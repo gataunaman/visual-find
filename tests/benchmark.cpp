@@ -110,6 +110,25 @@ void awaitOverlay(const Child& child) {
     while (!IsWindowVisible(FindWindowW(L"VisualFind.Overlay",nullptr)) && vf::milliseconds(start)<4000) wait(10);
     require(IsWindowVisible(FindWindowW(L"VisualFind.Overlay",nullptr)),"Matching text did not show overlay");
 }
+std::wstring queryText(const Child& child) {
+    wchar_t text[128]{};
+    SendMessageW(GetDlgItem(child.window(),100),WM_GETTEXT,128,reinterpret_cast<LPARAM>(text));
+    return text;
+}
+bool waitOverlay(bool visible, double timeout = 4000) {
+    const auto start = vf::Clock::now();
+    while (IsWindowVisible(FindWindowW(L"VisualFind.Overlay",nullptr)) != visible &&
+           vf::milliseconds(start) < timeout) wait(10);
+    return IsWindowVisible(FindWindowW(L"VisualFind.Overlay",nullptr)) == visible;
+}
+void clickAt(int x, int y) {
+    POINT original{}; GetCursorPos(&original);
+    require(SetCursorPos(x,y),"Cannot position fixture click");
+    INPUT input[2]{}; input[0].type=input[1].type=INPUT_MOUSE;
+    input[0].mi.dwFlags=MOUSEEVENTF_LEFTDOWN; input[1].mi.dwFlags=MOUSEEVENTF_LEFTUP;
+    require(SendInput(2,input,sizeof(INPUT))==2,"Cannot click fixture");
+    wait(80); SetCursorPos(original.x,original.y);
+}
 uint64_t cpuTime(HANDLE process) {
     FILETIME creation{},exit{},kernel{},user{};
     require(GetProcessTimes(process,&creation,&exit,&kernel,&user),"Cannot measure process CPU");
@@ -130,12 +149,7 @@ void hotkey() {
     require(SendInput(6,input,sizeof(INPUT))==6,"Could not send fixture hotkey");
 }
 void clickFixture(const MONITORINFO& info) {
-    POINT original{}; GetCursorPos(&original);
-    require(SetCursorPos(info.rcMonitor.left+70,info.rcMonitor.top+130),"Cannot position fixture click");
-    INPUT input[2]{}; input[0].type=input[1].type=INPUT_MOUSE;
-    input[0].mi.dwFlags=MOUSEEVENTF_LEFTDOWN;input[1].mi.dwFlags=MOUSEEVENTF_LEFTUP;
-    require(SendInput(2,input,sizeof(INPUT))==2,"Cannot click fixture");
-    wait(80); SetCursorPos(original.x,original.y);
+    clickAt(info.rcMonitor.left+70, info.rcMonitor.top+130);
 }
 }
 
@@ -201,7 +215,8 @@ int main(int argc, char**) {
         }
         const auto executable=std::filesystem::absolute(L"dist/VisualFind/VisualFind.exe");
         double cpuPercent{},idleMs{}; PROCESS_MEMORY_COUNTERS_EX idleMemory{},afterMemory{};
-        bool hotkeyPassed{},restorePassed{},focusPassed{},displayPassed{},cancelPassed{};
+        bool hotkeyPassed{},restorePassed{},targetClickPassed{},pausePassed{},resumePassed{},
+             displayPassed{},cancelPassed{};
         for (int i=0;i<5;++i) {
             const auto start=vf::Clock::now(); Child child(executable,L"--quiet");
             require(WaitForInputIdle(child.process.hProcess,10000)==0,"App did not become input-ready");
@@ -234,9 +249,33 @@ int main(int argc, char**) {
                 require(under==fixture,"Overlay should allow mouse input through to the fixture");
                 SendMessageW(edit,WM_KEYDOWN,VK_ESCAPE,0); wait(50);
                 restorePassed=!IsWindowVisible(child.window())&&GetForegroundWindow()==fixture;
-                hotkey(); awaitSession(child); awaitOverlay(child); clickFixture(info); wait(80);
-                focusPassed=!IsWindowVisible(child.window()) && GetForegroundWindow()==fixture &&
-                            !IsWindowVisible(FindWindowW(L"VisualFind.Overlay",nullptr));
+                hotkey(); awaitSession(child); awaitOverlay(child);
+                require(queryText(child)==L"algorithm","Fresh session should keep the typed query");
+                clickFixture(info); wait(120);
+                targetClickPassed=IsWindowVisible(child.window()) && GetForegroundWindow()==fixture &&
+                                  IsWindowVisible(FindWindowW(L"VisualFind.Overlay",nullptr)) &&
+                                  queryText(child)==L"algorithm";
+                // An unrelated window pauses the session: highlights hide, the bar and query stay.
+                WNDCLASSW otherClass{};
+                otherClass.hInstance=GetModuleHandleW(nullptr); otherClass.lpfnWndProc=DefWindowProcW;
+                otherClass.hbrBackground=static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH));
+                otherClass.lpszClassName=L"VisualFind.BenchmarkOther";
+                RegisterClassW(&otherClass);
+                const int otherX=info.rcMonitor.left+40, otherY=info.rcMonitor.bottom-200;
+                const HWND other=CreateWindowExW(WS_EX_TOPMOST,otherClass.lpszClassName,L"Unrelated fixture",
+                    WS_POPUP|WS_VISIBLE,otherX,otherY,240,120,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
+                require(other,"Cannot create unrelated fixture");
+                SetWindowPos(other,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_SHOWWINDOW);
+                clickAt(otherX+120,otherY+60); wait(150);
+                pausePassed=IsWindowVisible(child.window()) && GetForegroundWindow()==other &&
+                            !IsWindowVisible(FindWindowW(L"VisualFind.Overlay",nullptr)) &&
+                            queryText(child)==L"algorithm";
+                // Returning to the target resumes with a fresh capture; highlights come back.
+                clickFixture(info);
+                const bool overlayReturned=waitOverlay(true);
+                resumePassed=overlayReturned && GetForegroundWindow()==fixture &&
+                             IsWindowVisible(child.window()) && queryText(child)==L"algorithm";
+                DestroyWindow(other); wait(50);
                 hotkey(); awaitSession(child); awaitOverlay(child);
                 PostMessageW(child.window(),WM_DISPLAYCHANGE,32,0); wait(80);
                 displayPassed=!IsWindowVisible(child.window()) && !IsWindowVisible(FindWindowW(L"VisualFind.Overlay",nullptr));
@@ -249,8 +288,11 @@ int main(int argc, char**) {
             require(child.code()==0,"App returned a failing exit code");
         }
         std::cout << "Lifecycle: hotkey=" << hotkeyPassed << " restore=" << restorePassed
-                  << " focus=" << focusPassed << " display=" << displayPassed << " cancel=" << cancelPassed << '\n';
-        require(hotkeyPassed&&restorePassed&&focusPassed&&displayPassed&&cancelPassed,"App lifecycle check failed");
+                  << " target_click=" << targetClickPassed << " pause=" << pausePassed
+                  << " resume=" << resumePassed << " display=" << displayPassed
+                  << " cancel=" << cancelPassed << '\n';
+        require(hotkeyPassed&&restorePassed&&targetClickPassed&&pausePassed&&resumePassed&&
+                displayPassed&&cancelPassed,"App lifecycle check failed");
         SetForegroundWindow(fixture); wait(100);
         const auto smokePath=std::filesystem::absolute(L"docs/app-smoke.json");
         {
@@ -272,7 +314,8 @@ int main(int argc, char**) {
            <<",\n  \"after_session_working_set_mib\": "<<afterMemory.WorkingSetSize/1048576.0
            <<",\n  \"after_session_private_mib\": "<<afterMemory.PrivateUsage/1048576.0
            <<",\n  \"global_hotkey_over_fixture\": true,\n  \"escape_restores_focus\": true,\n"
-             "  \"overlay_click_through\": true,\n  \"focus_loss_closes\": true,\n"
+             "  \"overlay_click_through\": true,\n  \"target_click_keeps_session\": true,\n"
+             "  \"other_window_pauses_session\": true,\n  \"returning_to_target_resumes\": true,\n"
              "  \"display_change_closes\": true,\n  \"cancel_discards_stale_ocr\": true\n}\n";
         out.close(); DestroyWindow(fixture);
         std::cout<<"PASS local OCR fixture, phrases, bounding boxes, transparent overlay, global hotkey, focus, display change, cancel, refresh, cached search, and Escape.\n"

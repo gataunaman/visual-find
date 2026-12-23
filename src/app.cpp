@@ -2,6 +2,7 @@
 #include "overlay.hpp"
 #include "desktop.hpp"
 #include "accessible.hpp"
+#include "session.hpp"
 #include <commctrl.h>
 #include <shellapi.h>
 #include <dwmapi.h>
@@ -16,7 +17,7 @@
 
 namespace {
 constexpr UINT CapturedMessage = WM_APP + 1, FinishedMessage = WM_APP + 2;
-constexpr UINT TrayMessage = WM_APP + 3, ScrollMessage = WM_APP + 4;
+constexpr UINT TrayMessage = WM_APP + 3, ScrollMessage = WM_APP + 4, FocusMessage = WM_APP + 5;
 constexpr UINT_PTR ScrollDebounceTimer = 10, ScrollMaxTimer = 11;
 constexpr int SearchId = 100, PreviousId = 101, NextId = 102, RefreshId = 103, CloseId = 104;
 constexpr int TraySearchId = 201, TrayExitId = 202;
@@ -60,12 +61,12 @@ Options parseOptions() {
     }
     return result;
 }
-struct Job { uint64_t token; HMONITOR monitor; vf::Clock::time_point started; bool desktop; HWND target; };
-struct Captured { uint64_t token; vf::Coordinates coordinates; double captureMs; };
+struct Job { vf::SessionRevision revision; HMONITOR monitor; vf::Clock::time_point started; bool desktop; HWND target; };
+struct Captured { vf::SessionRevision revision; vf::Coordinates coordinates; double captureMs; };
 // One lane's result for a session. The OCR lane may send a partial result (`final` false) before its
 // last; the text lane (accessibility and desktop labels) sends exactly one.
 struct Finished {
-    uint64_t token{};
+    vf::SessionRevision revision{};
     bool text{}, final = true;
     std::vector<vf::Word> words;  // OCR lane
     vf::ExactText exact;          // text lane
@@ -88,6 +89,8 @@ class Application {
     bool scrollMaxArmed_{};
     static inline HHOOK mouseHook_{};
     static inline Application* hooked_{};
+    static inline HWINEVENTHOOK focusHook_{};
+    static inline Application* focusHooked_{};
     HFONT font_{}, smallFont_{};
     HBRUSH whiteBrush_ = CreateSolidBrush(RGB(255,255,255));
     HBRUSH editBrush_ = CreateSolidBrush(RGB(245,247,250));
@@ -100,14 +103,17 @@ class Application {
     size_t selection_{};
     UINT dpi_ = 96;
     bool active_{}, loading_{}, capturing_{}, ready_{}, trayAdded_{}, hotkeyRegistered_{}, exiting_{};
+    // Cross-thread mirror of the session counter; the UI thread owns the full session state.
     std::atomic<uint64_t> token_{0};
+    vf::SessionState session_;
     std::mutex mutex_;
     std::condition_variable condition_;
     std::optional<Job> pending_, pendingText_;
     // The latest capture, shared with the text lane so it can find the lines actually drawn.
-    struct Frame { uint64_t token{}; std::shared_ptr<vf::Bitmap> bitmap; vf::Coordinates coordinates; };
-    struct TextStatus { uint64_t token{}; bool done{}; size_t words{}; };
+    struct Frame { vf::SessionRevision revision{}; std::shared_ptr<vf::Bitmap> bitmap; vf::Coordinates coordinates; };
+    struct TextStatus { vf::SessionRevision revision{}; bool done{}; size_t words{}; };
     Frame frame_;
+    vf::SessionRevision issued_{};  // latest revision handed to the workers
     TextStatus textStatus_;
     std::condition_variable textCondition_, frameCondition_, textDone_;
     bool stopping_{};
@@ -149,7 +155,7 @@ class Application {
             }
             if (message == WM_KEYDOWN) {
                 if (w == VK_ESCAPE) { app->closeSession(); return 0; }
-                if (w == VK_F5) { app->beginSession(); return 0; }
+                if (w == VK_F5) { app->refreshPixels(); return 0; }
                 if (w == VK_TAB) {
                     const HWND next = GetNextDlgTabItem(app->window_, window, GetKeyState(VK_SHIFT) < 0);
                     if (next) SetFocus(next);
@@ -251,52 +257,131 @@ class Application {
         KillTimer(window_, ScrollDebounceTimer); KillTimer(window_, ScrollMaxTimer);
         scrollMaxArmed_ = false;
     }
+    // Foreground changes wake the session so a click on the target keeps it alive and an unrelated
+    // window pauses it. The callback only posts; the UI thread decides.
+    static void CALLBACK foregroundEvent(HWINEVENTHOOK, DWORD event, HWND, LONG, LONG, DWORD, DWORD) {
+        if (event == EVENT_SYSTEM_FOREGROUND && focusHooked_ && !focusHooked_->exiting_)
+            PostMessageW(focusHooked_->window_, FocusMessage, 0, 0);
+    }
+    void startFocusWatch() {
+        if (focusHook_) return;
+        focusHooked_ = this;
+        focusHook_ = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
+                                     foregroundEvent, 0, 0, WINEVENT_OUTOFCONTEXT);
+    }
+    void stopFocusWatch() {
+        if (focusHook_) { UnhookWinEvent(focusHook_); focusHook_ = nullptr; }
+        focusHooked_ = nullptr;
+    }
+    static vf::TargetId targetIdentity(HWND window) {
+        DWORD process{};
+        if (window) GetWindowThreadProcessId(window, &process);
+        return {process, static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(window))};
+    }
+    bool isTargetWindow(HWND window) const {
+        const HWND root = window ? GetAncestor(window, GA_ROOT) : nullptr;
+        if (!root || !originalWindow_) return false;
+        if (root == originalWindow_) return true;
+        return vf::isDesktopWindow(originalWindow_) && vf::isDesktopWindow(root);
+    }
     void onScroll() {
-        if (!active_ || exiting_) return;
+        if (!session_.active() || exiting_ || session_.phase() != vf::SessionPhase::Running) return;
         POINT point{}; GetCursorPos(&point);
         const HWND at = WindowFromPoint(point);
         if ((at && GetAncestor(at, GA_ROOT) == window_) ||
             MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) != monitor_) return;
+        session_.cancelNavigation();  // manual interference stops pending movement
         overlay_->hide();  // highlights are stale as soon as content moves
         SetTimer(window_, ScrollDebounceTimer, 200, nullptr);
         if (!scrollMaxArmed_) { scrollMaxArmed_ = true; SetTimer(window_, ScrollMaxTimer, 1000, nullptr); }
     }
-    void beginSession(HWND foreground = nullptr, bool automatic = false) {
-        if (exiting_) return;
-        const auto monitor = vf::cursorMonitor();
-        const bool existing = active_;
+    // One capture for the current session revision. Opening resets the query; refreshing keeps it
+    // and the target.
+    void startCapture(HMONITOR monitor, bool automatic, bool reposition) {
+        const auto revision = session_.refresh();
         scrollMaxArmed_ = false;
         KillTimer(window_, ScrollDebounceTimer); KillTimer(window_, ScrollMaxTimer);
-        if (!existing) originalWindow_ = foreground ? foreground : GetForegroundWindow();
-        active_ = true; loading_ = true; capturing_ = true; ready_ = false;
-        const uint64_t token = ++token_;
+        loading_ = true; capturing_ = true; ready_ = false;
         sessionStart_ = vf::Clock::now();
         overlay_->release(); index_.reset(); matches_.clear(); selection_ = 0;
         ocrWords_.clear(); exact_ = {}; ocrArrived_ = ocrFinal_ = textFinal_ = failed_ = false; firstMs_ = 0;
-        if (!existing) SetWindowTextW(edit_, L"");
         SetWindowTextW(count_, automatic ? L"Updating" : L"Scanning");
         if (!automatic) setStatus(L"Reading this monitor locally...\nEnter next   |   Shift+Enter previous   |   F5 refresh   |   Esc close");
-        if (!existing || monitor != monitor_) positionSearch(monitor);  // keep a dragged bar in place
+        if (reposition || monitor != monitor_) positionSearch(monitor);  // keep a dragged bar in place
         monitor_ = monitor;
         startScrollWatch();
         if (!SetWindowDisplayAffinity(window_, 0x00000011 /* WDA_EXCLUDEFROMCAPTURE */))
             throw vf::winError("Cannot exclude search bar from OCR capture");
         // Use WM_HOTKEY's foreground permission before asynchronous capture.
         // Exclude only until the worker has copied the pixels, then allow screenshots.
-        showSearch(); uiMs_ = vf::milliseconds(sessionStart_);
+        if (!automatic) { showSearch(); uiMs_ = vf::milliseconds(sessionStart_); }
         {
             std::lock_guard lock(mutex_);
-            const Job job{token,monitor,sessionStart_,vf::isDesktopWindow(originalWindow_),originalWindow_};
+            const Job job{revision, monitor, sessionStart_, vf::isDesktopWindow(originalWindow_), originalWindow_};
+            issued_ = revision;
             pending_ = job; pendingText_ = job;
             frame_ = {}; textStatus_ = {};
         }
         condition_.notify_one(); textCondition_.notify_one();
     }
+    void openSession(HWND foreground = nullptr) {
+        if (exiting_ || session_.active()) return;
+        originalWindow_ = foreground ? foreground : GetForegroundWindow();
+        session_.open(targetIdentity(originalWindow_));
+        token_ = session_.revision().session;
+        active_ = true;
+        monitor_ = nullptr;
+        startFocusWatch();
+        startCapture(vf::cursorMonitor(), false, true);
+    }
+    void refreshPixels(bool automatic = false) {
+        if (exiting_ || session_.phase() != vf::SessionPhase::Running) return;
+        startCapture(vf::cursorMonitor(), automatic, false);
+    }
+    // Hotkey/tray activation: open a fresh session, or bring the existing bar back with its query.
+    void activateSearch(HWND foreground = nullptr) {
+        if (exiting_) return;
+        if (!session_.active()) { openSession(foreground); return; }
+        const auto change = session_.focus(vf::FocusOwner::SearchBar);
+        showSearch();
+        if (change.resumed) refreshPixels(true);
+        else if (ready_) render();
+    }
+    void onForegroundChange() {
+        if (!session_.active() || exiting_) return;
+        const HWND foreground = GetForegroundWindow();
+        if (!foreground) return;
+        const HWND root = GetAncestor(foreground, GA_ROOT);
+        if (root == window_) {
+            const auto change = session_.focus(vf::FocusOwner::SearchBar);
+            if (change.resumed) refreshPixels(true);
+            return;
+        }
+        if (!IsWindow(originalWindow_) || targetIdentity(originalWindow_) != session_.target()) {
+            closeSession(false);
+            return;
+        }
+        if (isTargetWindow(root)) {
+            const auto change = session_.focus(vf::FocusOwner::Target);
+            if (change.resumed) refreshPixels(true);
+        } else {
+            const auto change = session_.focus(vf::FocusOwner::Other);
+            if (change.paused) {
+                overlay_->hide();
+                stopScrollWatch();
+                SetWindowDisplayAffinity(window_, 0 /* WDA_NONE */);
+                setStatus(L"Paused — return to the target window or the search bar to resume.\nEsc close");
+            }
+        }
+    }
     void closeSession(bool restore = true) {
         const bool hadFocus = GetForegroundWindow() == window_;
         stopScrollWatch();
-        ++token_; active_ = false; loading_ = false; capturing_ = false; ready_ = false;
-        { std::lock_guard lock(mutex_); pending_.reset(); pendingText_.reset(); frame_ = {}; }
+        stopFocusWatch();
+        session_.close();
+        token_ = session_.revision().session;
+        active_ = false; loading_ = false; capturing_ = false; ready_ = false;
+        { std::lock_guard lock(mutex_); pending_.reset(); pendingText_.reset(); frame_ = {}; textStatus_ = {}; }
         ShowWindow(window_, SW_HIDE);
         SetWindowDisplayAffinity(window_, 0 /* WDA_NONE */);
         if (overlay_) overlay_->release();
@@ -313,8 +398,10 @@ class Application {
         return text;
     }
     void updateSearch() {
-        if (!active_ || !ready_ || !index_) return;
+        if (!session_.active()) return;
         const auto text = query();
+        session_.editQuery(text);  // even before the first result, so stale query results stay stale
+        if (!ready_ || !index_) return;
         const auto start = vf::Clock::now();
         matches_ = index_->find(text); selection_ = 0;
         searchMs_ = vf::milliseconds(start);
@@ -344,13 +431,14 @@ class Application {
         if (!options_.smokeOutput.empty()) SetTimer(window_,8,80,nullptr);
     }
     void render() {
+        if (session_.phase() != vf::SessionPhase::Running) { overlay_->hide(); return; }
         overlayMs_ = overlay_->render(matches_, selection_);
         std::wstring count = matches_.empty() ? L"0 matches" :
             std::to_wstring(selection_+1) + L" / " + std::to_wstring(matches_.size());
         SetWindowTextW(count_, count.c_str());
     }
     void navigate(int direction) {
-        if (matches_.empty()) return;
+        if (matches_.empty() || session_.phase() != vf::SessionPhase::Running) return;
         selection_ = direction > 0 ? (selection_+1) % matches_.size() :
                      (selection_+matches_.size()-1) % matches_.size();
         render(); SetFocus(edit_);
@@ -366,26 +454,27 @@ class Application {
         std::nth_element(heights.begin(), heights.begin() + heights.size() / 2, heights.end());
         return heights[heights.size() / 2] < 11;
     }
-    void publishFrame(uint64_t token, const vf::Capture& capture) {
+    void publishFrame(const Job& job, const vf::Capture& capture) {
         {
             std::lock_guard lock(mutex_);
-            if (token != token_) return;  // closed meanwhile: do not keep a stale screenshot alive
-            frame_ = Frame{token, capture.bitmap, capture.coordinates};
+            if (job.revision.session != token_.load()) return;  // stale session: do not keep its screenshot
+            frame_ = Frame{job.revision, capture.bitmap, capture.coordinates};
         }
         frameCondition_.notify_all();
     }
-    // Words the text lane found for this session, once it has finished (0 if it has not within `wait`).
-    size_t exactWords(uint64_t token, std::chrono::milliseconds wait) {
+    // Words the text lane found for this frame, once it has finished (0 if it has not within `wait`).
+    size_t exactWords(const vf::SessionRevision& revision, std::chrono::milliseconds wait) {
         std::unique_lock lock(mutex_);
         textDone_.wait_for(lock, wait, [&] {
-            return stopping_ || token_ != token || (textStatus_.token == token && textStatus_.done);
+            return stopping_ || revision.session != token_.load() ||
+                   (textStatus_.revision == revision && textStatus_.done);
         });
-        return textStatus_.token == token && textStatus_.done ? textStatus_.words : 0;
+        return textStatus_.revision == revision && textStatus_.done ? textStatus_.words : 0;
     }
     std::unique_ptr<Finished> ocrResult(const Job& job, std::vector<vf::Word> words, bool final,
                                         const std::wstring& language, double captureMs, double ocrMs) {
         auto result = std::make_unique<Finished>();
-        result->token = job.token; result->final = final; result->words = std::move(words);
+        result->revision = job.revision; result->final = final; result->words = std::move(words);
         result->language = language; result->captureMs = captureMs; result->ocrMs = ocrMs;
         return result;
     }
@@ -406,15 +495,15 @@ class Application {
                     // Let the compositor apply capture exclusion before taking the screenshot.
                     DwmFlush();
                     auto capture = vf::captureScreen(job.monitor, vf::Ocr::maxDimension());
-                    if (job.token != token_) continue;
+                    if (job.revision.session != token_.load()) continue;
                     post(CapturedMessage, std::make_unique<Captured>(Captured{
-                        job.token,capture.coordinates,capture.captureMs}));
-                    publishFrame(job.token, capture);  // after the post: text results never overtake it
+                        job.revision, capture.coordinates, capture.captureMs}));
+                    publishFrame(job, capture);  // after the post: text results never overtake it
                     const auto coordinates = capture.coordinates;
                     const auto pixels = capture.bitmap;  // kept for a possible enlarged second pass
                     const double captureMs = capture.captureMs;
                     auto output = ocr.recognize(capture);
-                    if (job.token != token_) continue;
+                    if (job.revision.session != token_.load()) continue;
                     const bool retry = tooSmall(output.words);
                     // Show what the first pass found right away; the second pass only refines it.
                     post(FinishedMessage, ocrResult(job, retry ? output.words : std::move(output.words), !retry,
@@ -422,34 +511,39 @@ class Application {
                     if (!retry) continue;
                     // Tiny text (zoomed-out pages) is often unreadable at native size. When the
                     // application reported its text exactly, enlarging adds nothing: skip it.
-                    if (exactWords(job.token, std::chrono::milliseconds(300)) < 20 && job.token == token_) {
+                    if (exactWords(job.revision, std::chrono::milliseconds(300)) < 20 &&
+                        job.revision.session == token_.load()) {
                         auto big = vf::upscale(*pixels, coordinates, 2.0, vf::Ocr::maxDimension());
                         auto second = ocr.recognize(big);
-                        if (job.token != token_) continue;
+                        if (job.revision.session != token_.load()) continue;
                         if (second.words.size() > output.words.size()) {
                             second.ocrMs += output.ocrMs; output = std::move(second);
                         }
                     }
-                    if (job.token == token_)
+                    if (job.revision.session == token_.load())
                         post(FinishedMessage, ocrResult(job, std::move(output.words), true,
                                                         output.language, captureMs, output.ocrMs));
                 } catch (const winrt::hresult_error& e) {
-                    auto failed = std::make_unique<Finished>(); failed->token = job.token;
+                    auto failed = std::make_unique<Finished>(); failed->revision = job.revision;
                     failed->error = L"Windows OCR: " + std::wstring(e.message());
-                    if (job.token == token_) post(FinishedMessage, std::move(failed));
+                    if (job.revision.session == token_.load()) post(FinishedMessage, std::move(failed));
                 } catch (const std::exception& e) {
-                    auto failed = std::make_unique<Finished>(); failed->token = job.token;
+                    auto failed = std::make_unique<Finished>(); failed->revision = job.revision;
                     failed->error = wide(e.what());
-                    if (job.token == token_) post(FinishedMessage, std::move(failed));
+                    if (job.revision.session == token_.load()) post(FinishedMessage, std::move(failed));
                 }
             }
             }
             winrt::uninit_apartment();
         } catch (const winrt::hresult_error& e) {
-            auto finished = std::make_unique<Finished>(); finished->token = token_;
+            vf::SessionRevision revision{};
+            { std::lock_guard lock(mutex_); revision = issued_; }
+            auto finished = std::make_unique<Finished>(); finished->revision = revision;
             finished->error = e.message().c_str(); post(FinishedMessage, std::move(finished));
         } catch (const std::exception& e) {
-            auto finished = std::make_unique<Finished>(); finished->token = token_;
+            vf::SessionRevision revision{};
+            { std::lock_guard lock(mutex_); revision = issued_; }
+            auto finished = std::make_unique<Finished>(); finished->revision = revision;
             finished->error = wide(e.what()); post(FinishedMessage, std::move(finished));
         }
     }
@@ -474,7 +568,7 @@ class Application {
                 vf::PageRead page;
                 for (int attempt = 0; attempt < 8; ++attempt) {
                     page = reader->read(root, area, {root, window_, overlayWindow});
-                    if (page.ready || job.token != token_) break;
+                    if (page.ready || job.revision.session != token_.load()) break;
                     // Browsers build their accessibility tree when first asked, then keep it.
                     std::this_thread::sleep_for(std::chrono::milliseconds(150));
                 }
@@ -489,9 +583,9 @@ class Application {
         {
             std::unique_lock lock(mutex_);
             frameCondition_.wait_for(lock, std::chrono::milliseconds(300), [&] {
-                return stopping_ || token_ != job.token || frame_.token == job.token;
+                return stopping_ || job.revision.session != token_.load() || frame_.revision == job.revision;
             });
-            if (frame_.token == job.token) { pixels = frame_.bitmap; coordinates = frame_.coordinates; }
+            if (frame_.revision == job.revision) { pixels = frame_.bitmap; coordinates = frame_.coordinates; }
         }
         if (job.desktop) return pixels ? vf::exactLabels(vf::desktopLabels(coordinates, window_)) : vf::ExactText{};
         return vf::layoutText(nodes, pixels ? &coordinates : nullptr, pixels.get());
@@ -509,15 +603,15 @@ class Application {
                     if (stopping_) break;
                     job = *pendingText_; pendingText_.reset();
                 }
-                auto result = std::make_unique<Finished>(); result->token = job.token; result->text = true;
+                auto result = std::make_unique<Finished>(); result->revision = job.revision; result->text = true;
                 try { result->exact = collectText(job, reader.get()); } catch (...) { /* OCR still covers the screen */ }
                 {
                     std::lock_guard lock(mutex_);
-                    if (frame_.token == job.token) frame_.bitmap.reset();  // release the screenshot
-                    textStatus_ = TextStatus{job.token, true, result->exact.words.size()};
+                    if (frame_.revision == job.revision) frame_.bitmap.reset();  // release the screenshot
+                    textStatus_ = TextStatus{job.revision, true, result->exact.words.size()};
                 }
                 textDone_.notify_all();
-                if (job.token == token_) post(FinishedMessage, std::move(result));
+                if (job.revision.session == token_.load()) post(FinishedMessage, std::move(result));
             }
         }
         if (SUCCEEDED(initialised)) CoUninitialize();
@@ -548,7 +642,7 @@ class Application {
         const int selected = TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,
                                             point.x,point.y,0,window_,nullptr);
         DestroyMenu(menu);
-        if (selected == TraySearchId) beginSession(foreground);
+        if (selected == TraySearchId) activateSearch(foreground);
         else if (selected == TrayExitId) exit();
     }
     void exit() {
@@ -607,13 +701,14 @@ class Application {
     }
     LRESULT message(UINT message, WPARAM w, LPARAM l) {
         if (message == taskbarCreated_) { addTray(false); return 0; }
-        if (message == activateMessage_) { beginSession(); return 0; }
+        if (message == activateMessage_) { activateSearch(); return 0; }
         switch (message) {
         case ScrollMessage: onScroll(); return 0;
-        case WM_HOTKEY: if (w == 1) beginSession(); return 0;
+        case FocusMessage: onForegroundChange(); return 0;
+        case WM_HOTKEY: if (w == 1) activateSearch(); return 0;
         case CapturedMessage: {
             std::unique_ptr<Captured> captured(reinterpret_cast<Captured*>(l));
-            if (active_ && captured->token == token_) {
+            if (session_.active() && session_.acceptsFrame(captured->revision)) {
                 if (!SetWindowDisplayAffinity(window_, 0 /* WDA_NONE */))
                     throw vf::winError("Cannot restore search bar in screenshots");
                 overlay_->prepare(captured->coordinates);
@@ -622,7 +717,7 @@ class Application {
         }
         case FinishedMessage: {
             std::unique_ptr<Finished> finished(reinterpret_cast<Finished*>(l));
-            if (!active_ || finished->token != token_) return 0;
+            if (!session_.active() || !session_.acceptsFrame(finished->revision)) return 0;
             if (failed_) return 0;  // an error is on screen; F5 starts over
             if (!finished->error.empty()) {
                 SetWindowDisplayAffinity(window_, 0 /* WDA_NONE */);
@@ -640,27 +735,26 @@ class Application {
         case WM_TIMER:
             if (w == 7) { KillTimer(window_,7); PostMessageW(window_,WM_HOTKEY,1,0); }
             else if (w == 8) { KillTimer(window_,8); smoke(); }
-            else if (w == ScrollDebounceTimer || w == ScrollMaxTimer) beginSession(nullptr, true);
+            else if (w == ScrollDebounceTimer || w == ScrollMaxTimer) refreshPixels(true);
             else if (w == 9) { KillTimer(window_,9); smokePassed_ = false; finishSmoke(); }
             return 0;
         case WM_COMMAND:
             if (LOWORD(w) == TrayExitId) exit();
-            else if (LOWORD(w) == TraySearchId) beginSession();
+            else if (LOWORD(w) == TraySearchId) activateSearch();
             else if (LOWORD(w) == SearchId && HIWORD(w) == EN_CHANGE) updateSearch();
             else if (HIWORD(w) == BN_CLICKED) {
                 switch (LOWORD(w)) {
                 case PreviousId: navigate(-1); break;
                 case NextId: navigate(1); break;
-                case RefreshId: beginSession(); break;
+                case RefreshId: refreshPixels(); break;
                 case CloseId: closeSession(); break;
                 }
             }
             return 0;
         case WM_ACTIVATE:
-            if (LOWORD(w) == WA_INACTIVE && active_ && !capturing_ && IsWindowVisible(window_))
-                closeSession(false);
+            if (session_.active()) PostMessageW(window_, FocusMessage, 0, 0);
             return 0;
-        case WM_DISPLAYCHANGE: if (active_) closeSession(); return 0;
+        case WM_DISPLAYCHANGE: if (session_.active()) closeSession(); return 0;
         case WM_DPICHANGED: {
             const auto rect = reinterpret_cast<RECT*>(l);
             SetWindowPos(window_,nullptr,rect->left,rect->top,rect->right-rect->left,
@@ -671,7 +765,7 @@ class Application {
         case WM_QUERYENDSESSION: exit(); return TRUE;
         case TrayMessage:
             if (l == WM_RBUTTONUP || l == WM_CONTEXTMENU) trayMenu();
-            else if (l == WM_LBUTTONDBLCLK) beginSession();
+            else if (l == WM_LBUTTONDBLCLK) activateSearch();
             return 0;
         case WM_CTLCOLOREDIT:
             SetTextColor(reinterpret_cast<HDC>(w),RGB(24,34,52));
@@ -764,7 +858,9 @@ public:
         }
     }
     ~Application() {
-        exiting_ = true; ++token_;
+        exiting_ = true;
+        stopFocusWatch(); stopScrollWatch();
+        session_.close(); token_ = session_.revision().session;
         { std::lock_guard lock(mutex_); stopping_ = true; pending_.reset(); pendingText_.reset(); }
         condition_.notify_all(); textCondition_.notify_all(); frameCondition_.notify_all(); textDone_.notify_all();
         if (worker_.joinable()) worker_.join();

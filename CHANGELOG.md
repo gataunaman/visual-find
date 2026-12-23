@@ -16,6 +16,7 @@ All notable changes are documented here. Format based on [Keep a Changelog](http
 
 ### Changed
 - F5 and automatic refreshes keep a dragged search bar in place when the cursor stays on the same monitor.
+- Clicking the window being searched keeps the search open with its query. Switching to an unrelated window pauses the search (highlights hide, the query remains); returning to the target window or the search bar resumes it with a fresh capture.
 
 ## [1.0.0]
 

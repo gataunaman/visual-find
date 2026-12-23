@@ -41,10 +41,11 @@ The three-dot grip and noninteractive parts of the floating window return the na
 | `src/layout.hpp` | Pure functions: finds text lines and word gaps from pixels (`inkLines`) and spreads a run's words along them (`spreadWords`). |
 | `src/desktop.hpp` | Optional local accessibility names and physical bounds for visible Explorer desktop shortcuts, merged once into the cached index. |
 | `src/ocr.hpp` | Lazy creation of the Windows OCR engine, language selection, BGRA-to-SoftwareBitmap memory copy, recognition, and extraction of word boxes. |
-| `src/search.hpp` | Unicode/whitespace normalization, text-to-word spans, substring and phrase matching, and highlight regions. |
+| `src/search.hpp` | Unicode/whitespace normalization, text-to-word spans, substring and phrase matching, hit spans, and highlight regions. |
+| `src/session.hpp` | Pure session lifetime: target identity, focus state, session/layout/frame/query revisions, navigation cancellation, and late-result acceptance. |
 | `src/overlay.hpp` | Click-through, non-activating, topmost layered window and premultiplied BGRA highlight rendering. |
 | `src/app.manifest` | Per-monitor V2 DPI awareness, x64 identity, and execution with the caller's privileges. |
-| `build.ps1` | Pinned C++/WinRT build tool, projection generation, compilation, search tests, and portable packaging. |
+| `build.ps1` | Pinned C++/WinRT build tool, projection generation, compilation, search and session model tests, and portable packaging. |
 
 ## Capture, OCR, and coordinates
 
@@ -70,11 +71,13 @@ The selected result is represented by an index into the match vector. Enter and 
 
 ## Lifetime and concurrency
 
-A named mutex in the current Windows session prevents duplicate instances. A second launch sends an activation message to the existing search window, which begins a new session. The hidden search window receives the global hotkey and tray callbacks while idle. The worker waits on a condition variable when no capture is requested; there is no continuous desktop scan.
+A named mutex in the current Windows session prevents duplicate instances. A second launch sends an activation message to the existing search window, which brings an open session's bar back with its query or opens a new session when none is active. The hidden search window receives the global hotkey and tray callbacks while idle. The worker waits on a condition variable when no capture is requested; there is no continuous desktop scan.
 
-The worker queue retains the latest pending job. A monotonically increasing token identifies each session; refresh, close, and shutdown invalidate earlier jobs. Both worker and UI check tokens before accepting results. This prevents a delayed recognition result from reopening a dismissed session or replacing a refreshed index. It does not cancel an OCR call already executing: the worker finishes it, discards stale results, then processes the latest pending job.
+The worker queue retains the latest pending job. `src/session.hpp` tracks independent session, layout, frame and query revisions plus a monotonic navigation request ID. Opening a target starts a new session and clears the query; refreshing keeps the target and query and advances only the frame revision; editing the query advances its revision. Workers attach the revision they started under, and both worker and UI check it before accepting results. This prevents a delayed recognition result from replacing a refreshed index or moving a different target. It does not cancel an OCR call already executing: the worker finishes it, discards stale results, then processes the latest pending job.
 
-Esc, the close button, focus loss, and display changes hide both windows and release the session index and overlay surface. An explicit close attempts to return focus to the original application when appropriate. Focus-loss dismissal leaves focus with the newly selected application. F5 keeps the query, clears old highlights, and captures the current cursor monitor again.
+A foreground WinEvent hook wakes the session when focus changes. Clicking the target (or its child controls) keeps the session, query, and highlights and simply returns input focus to the application. Clicking the search bar refocuses it. Moving to an unrelated application pauses the session: target highlights hide, scrolling is no longer observed, and late results are rejected. Returning to the target window or the search bar resumes it with a fresh geometry check and capture, preserving the query. A reused or destroyed target window ends the session.
+
+Esc in the search bar, the close button, and display changes hide both windows and release the session index and overlay surface. An explicit close attempts to return focus to the original application when appropriate. F5 refreshes the capture while keeping the target and query. Automatic scroll refresh uses the same refresh path without stealing focus from the target. Focus-loss does not dismiss the search.
 
 Tray exit unregisters the hotkey and removes the icon. Destruction wakes and joins the worker before destroying its message target, then releases any queued result objects and GDI resources. Normal sessions retain no screenshot or OCR text on disk; diagnostic modes write measurements and outcomes.
 
