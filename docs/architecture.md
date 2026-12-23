@@ -46,6 +46,8 @@ The three-dot grip and noninteractive parts of the floating window return the na
 | `src/document_reader.hpp` | Provider interface for reading searchable blocks and revealing a hit. |
 | `src/reveal.hpp` | Directional selection over reading-order hits: commits only confirmed reveals, preserves selection on failure, wraps only with complete coverage. |
 | `src/native_reader.hpp` | TextPattern provider: reads a document as line blocks, locates character-unit ranges, scrolls an occurrence into view, verifies its text, and returns fresh clipped bounding rectangles. |
+| `src/selection.hpp` | Stable selected-occurrence key and reconciliation across reordering, edits, ambiguity, or removal; clears highlights without substituting identical text. |
+| `src/progress.hpp` | Coverage intervals, unread regions, stop reasons, selection sync, and progressive-status text from the plan table. |
 | `src/session.hpp` | Pure session lifetime: target identity, focus state, session/layout/frame/query revisions, navigation cancellation, and late-result acceptance. |
 | `src/overlay.hpp` | Click-through, non-activating, topmost layered window and premultiplied BGRA highlight rendering. |
 | `src/app.manifest` | Per-monitor V2 DPI awareness, x64 identity, and execution with the caller's privileges. |

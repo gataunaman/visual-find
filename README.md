@@ -75,7 +75,7 @@ The build produces `dist\VisualFind\VisualFind.exe`. `-Test` runs the search and
 
 ## Validation and measurements
 
-`tests\search_tests.cpp` checks case-insensitive and substring matching, phrases, Unicode normalization, empty queries, hit spans, highlight geometry, image scaling, and negative monitor coordinates. It does not test OCR accuracy. `tests\model_tests.cpp` checks session revisions, refresh versus opening, focus pause/resume, navigation cancellation, late worker results, document search over a fake 100-row reader, and Enter/Shift+Enter selection when a reveal fails or coverage is incomplete, without a desktop or OCR engine.
+`tests\search_tests.cpp` checks case-insensitive and substring matching, phrases, Unicode normalization, empty queries, hit spans, highlight geometry, image scaling, and negative monitor coordinates. It does not test OCR accuracy. `tests\model_tests.cpp` checks session revisions, refresh versus opening, focus pause/resume, navigation cancellation, late worker results, document search over a fake 100-row reader, and Enter/Shift+Enter selection when a reveal fails or coverage is incomplete, without a desktop or OCR engine. `tests\progress_tests.cpp` checks stable selection across inserted/deleted hits and ambiguity, and the progressive-status displays, without a desktop or OCR engine.
 
 The build also creates a benchmark tool, an application compatibility probe, and interactive workflow checks. Run these separately on an unlocked interactive desktop, from the project root:
 

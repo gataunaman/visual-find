@@ -31,6 +31,10 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Test compilation failed.' }
     & $compiler.Source @common tests\model_tests.cpp -o build\model-tests.exe -lnormaliz -luser32
     if ($LASTEXITCODE -ne 0) { throw 'Model test compilation failed.' }
+    if (Test-Path -LiteralPath 'tests\progress_tests.cpp') {
+        & $compiler.Source @common tests\progress_tests.cpp -o build\progress-tests.exe -lnormaliz -luser32
+        if ($LASTEXITCODE -ne 0) { throw 'Progress test compilation failed.' }
+    }
     if (Test-Path -LiteralPath 'tests\benchmark.cpp') {
         & $compiler.Source @common tests\benchmark.cpp build\resources.o -o build\VisualFind.Bench.exe -s @libraries
         if ($LASTEXITCODE -ne 0) { throw 'Benchmark compilation failed.' }
@@ -52,6 +56,10 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Search tests failed.' }
         & '.\build\model-tests.exe'
         if ($LASTEXITCODE -ne 0) { throw 'Model tests failed.' }
+        if (Test-Path -LiteralPath '.\build\progress-tests.exe') {
+            & '.\build\progress-tests.exe'
+            if ($LASTEXITCODE -ne 0) { throw 'Progress tests failed.' }
+        }
     }
     if ($Package) {
         Copy-Item -LiteralPath 'README.md','LICENSE' -Destination 'dist\VisualFind'
