@@ -42,10 +42,13 @@ The three-dot grip and noninteractive parts of the floating window return the na
 | `src/desktop.hpp` | Optional local accessibility names and physical bounds for visible Explorer desktop shortcuts, merged once into the cached index. |
 | `src/ocr.hpp` | Lazy creation of the Windows OCR engine, language selection, BGRA-to-SoftwareBitmap memory copy, recognition, and extraction of word boxes. |
 | `src/search.hpp` | Unicode/whitespace normalization, text-to-word spans, substring and phrase matching, hit spans, and highlight regions. |
+| `src/document.hpp` | Pure document model: blocks, locators, normalized hit spans, source-boundary maps, and reading-order block search. |
+| `src/document_reader.hpp` | Provider interface for reading searchable blocks and revealing a hit. |
+| `src/reveal.hpp` | Directional selection over reading-order hits: commits only confirmed reveals, preserves selection on failure, wraps only with complete coverage. |
 | `src/session.hpp` | Pure session lifetime: target identity, focus state, session/layout/frame/query revisions, navigation cancellation, and late-result acceptance. |
 | `src/overlay.hpp` | Click-through, non-activating, topmost layered window and premultiplied BGRA highlight rendering. |
 | `src/app.manifest` | Per-monitor V2 DPI awareness, x64 identity, and execution with the caller's privileges. |
-| `build.ps1` | Pinned C++/WinRT build tool, projection generation, compilation, search and session model tests, and portable packaging. |
+| `build.ps1` | Pinned C++/WinRT build tool, projection generation, compilation, search and model tests, and portable packaging. |
 
 ## Capture, OCR, and coordinates
 

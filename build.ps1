@@ -29,7 +29,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Application compilation failed.' }
     & $compiler.Source @common tests\search_tests.cpp -o build\search-tests.exe -lnormaliz -loleacc -loleaut32 -lole32 -luuid -luser32 -lgdi32
     if ($LASTEXITCODE -ne 0) { throw 'Test compilation failed.' }
-    & $compiler.Source @common tests\model_tests.cpp -o build\model-tests.exe
+    & $compiler.Source @common tests\model_tests.cpp -o build\model-tests.exe -lnormaliz -luser32
     if ($LASTEXITCODE -ne 0) { throw 'Model test compilation failed.' }
     if (Test-Path -LiteralPath 'tests\benchmark.cpp') {
         & $compiler.Source @common tests\benchmark.cpp build\resources.o -o build\VisualFind.Bench.exe -s @libraries

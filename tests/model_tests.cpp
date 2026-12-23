@@ -1,4 +1,7 @@
 #include "../src/session.hpp"
+#include "../src/document.hpp"
+#include "../src/reveal.hpp"
+#include "fake_document.hpp"
 #include <iostream>
 #include <stdexcept>
 
@@ -190,6 +193,93 @@ int main() {
             s.focus(FocusOwner::Other);
             check(!s.navigationCurrent(0) && !s.acceptsSession(targetRevision.session + 1),
                   "zero and foreign navigation IDs are never current");
+        }
+        // --- document search and fake 100-row reader navigation ---
+        {
+            test::FakeDocumentProvider provider;
+            DocumentIndex document(provider.read());
+            check(document.blocks().size() == 100, "fake reader exposes 100 rows");
+            check(document.blocks().front().originalOffsets.size() ==
+                      document.blocks().front().normalized.size() + 1 &&
+                  document.blocks().front().originalOffsets.front() == 0,
+                  "blocks carry a normalized-to-source boundary map");
+            const auto hits = document.find(L"automatic");
+            check(hits.size() == 3 && hits[0].block == 8 && hits[1].block == 48 &&
+                  hits[2].block == 86 && hits[0].begin == 0 && hits[0].end == 9,
+                  "document search finds three identical labels in reading order");
+            check(document.find(L"setting row 17").size() == 1 &&
+                  document.find(L"automatic setting").empty(),
+                  "document search stays inside each block");
+            check(document.find(L"").empty() && document.find(L" \t\n").empty(),
+                  "empty document query has no hits");
+
+            Navigator nav;
+            nav.setHits(hits, 1);  // row 48 is the visible occurrence when the query is typed
+            check(nav.hasSelection() && nav.selectedIndex() == 1 && nav.selected()->block == 48,
+                  "visible hit is the initial selection");
+            auto reveal = [&](const Hit& hit) { return provider.reveal(hit); };
+
+            auto out = nav.move(+1, reveal);
+            check(out.moved && !out.failed && !out.wrapped && out.selected &&
+                  out.selected->block == 86 && nav.selected()->block == 86 && out.index == 2 &&
+                  !out.regions.empty(),
+                  "Enter reveals the next off-screen occurrence");
+            out = nav.move(-1, reveal);
+            check(out.moved && !out.wrapped && out.selected->block == 48 &&
+                  nav.selected()->block == 48, "Shift+Enter returns to the previous occurrence");
+            out = nav.move(-1, reveal);
+            check(out.moved && out.selected->block == 8 && nav.selected()->block == 8 &&
+                  out.index == 0, "Shift+Enter continues to the earlier occurrence");
+
+            // A failed reveal leaves the last confirmed occurrence selected.
+            provider.failingBlocks.insert(48);
+            const int callsBefore = provider.revealCalls;
+            const int successesBefore = provider.successfulReveals;
+            out = nav.move(+1, reveal);
+            check(!out.moved && out.failed && out.error == L"Reveal failed for row 48" &&
+                  provider.revealCalls == callsBefore + 1 &&
+                  provider.successfulReveals == successesBefore && nav.selected()->block == 8 &&
+                  out.selected && out.selected->block == 8 && out.index == 0,
+                  "failed reveal keeps the last confirmed selection intact");
+            provider.failingBlocks.clear();
+
+            // With complete coverage a boundary move wraps only after a confirmed reveal.
+            const auto wrapped = nav.move(-1, reveal);
+            check(wrapped.moved && wrapped.wrapped && !wrapped.failed &&
+                  wrapped.selected->block == 86 && nav.selected()->block == 86 &&
+                  provider.lastRevealed == 86,
+                  "previous from the first hit wraps to the last hit when coverage is complete");
+            out = nav.move(+1, reveal);
+            check(out.moved && out.wrapped && out.selected->block == 8 &&
+                  nav.selected()->block == 8, "next from the last hit wraps to the first hit");
+            out = nav.move(+1, reveal);
+            check(out.moved && !out.wrapped && out.selected->block == 48 &&
+                  nav.selected()->block == 48, "next after wrapping continues in reading order");
+            check(provider.revealCalls == 7 && provider.successfulReveals == 6,
+                  "navigation attempted reveal for every move and committed only confirmed ones");
+
+            // Without confirmed coverage, the edges report a boundary instead of wrapping.
+            Navigator partial;
+            partial.setHits(hits, 2, false);
+            const int partialCallsBefore = provider.revealCalls;
+            out = partial.move(+1, reveal);
+            check(out.boundary && !out.moved && !out.failed && !out.wrapped &&
+                  partial.selected()->block == 86 && provider.revealCalls == partialCallsBefore,
+                  "incomplete coverage reports the boundary without wrapping or revealing");
+            partial.setHits(hits, 0, false);
+            out = partial.move(-1, reveal);
+            check(out.boundary && !out.moved && partial.selected()->block == 8 &&
+                  provider.revealCalls == partialCallsBefore,
+                  "backward boundary with incomplete coverage also does not wrap");
+            out = partial.move(+1, reveal);
+            check(out.moved && out.selected->block == 48, "moves within known coverage still work");
+
+            // An empty hit list reports a boundary and keeps no selection.
+            Navigator empty;
+            empty.setHits({});
+            out = empty.move(+1, reveal);
+            check(out.boundary && !out.moved && !out.failed && !empty.hasSelection(),
+                  "empty hit list reports a boundary");
         }
         std::cout << "All session tests passed.\n";
         return 0;
