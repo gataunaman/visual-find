@@ -35,6 +35,14 @@ try {
         & $compiler.Source @common tests\progress_tests.cpp -o build\progress-tests.exe -lnormaliz -luser32
         if ($LASTEXITCODE -ne 0) { throw 'Progress test compilation failed.' }
     }
+    if (Test-Path -LiteralPath 'tests\merge_tests.cpp') {
+        & $compiler.Source @common tests\merge_tests.cpp -o build\merge-tests.exe -lnormaliz -luser32
+        if ($LASTEXITCODE -ne 0) { throw 'Merge test compilation failed.' }
+    }
+    if (Test-Path -LiteralPath 'tests\targeting_tests.cpp') {
+        & $compiler.Source @common tests\targeting_tests.cpp -o build\targeting-tests.exe -lnormaliz -luser32
+        if ($LASTEXITCODE -ne 0) { throw 'Targeting test compilation failed.' }
+    }
     if (Test-Path -LiteralPath 'tests\benchmark.cpp') {
         & $compiler.Source @common tests\benchmark.cpp build\resources.o -o build\VisualFind.Bench.exe -s @libraries
         if ($LASTEXITCODE -ne 0) { throw 'Benchmark compilation failed.' }
@@ -59,6 +67,14 @@ try {
         if (Test-Path -LiteralPath '.\build\progress-tests.exe') {
             & '.\build\progress-tests.exe'
             if ($LASTEXITCODE -ne 0) { throw 'Progress tests failed.' }
+        }
+        if (Test-Path -LiteralPath '.\build\merge-tests.exe') {
+            & '.\build\merge-tests.exe'
+            if ($LASTEXITCODE -ne 0) { throw 'Merge tests failed.' }
+        }
+        if (Test-Path -LiteralPath '.\build\targeting-tests.exe') {
+            & '.\build\targeting-tests.exe'
+            if ($LASTEXITCODE -ne 0) { throw 'Targeting tests failed.' }
         }
     }
     if ($Package) {
