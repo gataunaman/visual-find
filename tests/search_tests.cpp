@@ -49,6 +49,29 @@ int main() {
               "independent X/Y scaling after integer dimension rounding");
         SearchIndex repeated({{L"aaaa", {0,0,10,10}, 0}});
         check(repeated.find(L"aa").size() == 2, "non-overlapping substring occurrences");
+        {
+            // Hit spans are the source of truth; geometry must match the old find() rectangles.
+            auto spans = index.findSpans(L"hello world");
+            check(spans.size() == 2 && spans[0].begin == 0 && spans[0].end == 11 &&
+                  spans[1].begin == 31 && spans[1].end == 42, "hit spans use normalized offsets");
+            check(index.text().substr(spans[1].begin, spans[1].end - spans[1].begin) == L"hello world",
+                  "hit span slices the normalized text");
+            auto geometry = index.geometry(spans[1]);
+            auto legacy = index.find(L"hello world")[1];
+            check(geometry.bounds == legacy.bounds && geometry.regions == legacy.regions,
+                  "span geometry equals find() rectangles");
+            check(index.geometry({999, 1000}).regions.empty() && index.findSpans(L" ").empty(),
+                  "empty or out-of-range spans produce no geometry");
+            check(repeated.findSpans(L"aa").size() == 2 &&
+                  repeated.findSpans(L"aa")[1].begin == 2, "spans advance past each occurrence");
+            // Compatibility normalization can change the query length but not the stored offsets.
+            auto wide = unicode.findSpans(L"hello");
+            check(wide.size() == 1 && wide[0].begin == 0 && wide[0].end == 5 &&
+                  unicode.findSpans(L"caf\u00E9")[0].end - unicode.findSpans(L"caf\u00E9")[0].begin == 4,
+                  "normalized spans stay consistent after Unicode compatibility folding");
+            check(unicode.geometry(wide[0]).bounds == unicode.find(L"hello")[0].bounds,
+                  "normalized span geometry keeps the original box");
+        }
         SearchIndex empty;
         check(empty.find(L"hello").empty(), "empty OCR result");
         SearchIndex whitespace({{L" ", {0,0,1,1}, 0}, {L"one", {0,0,20,10}, 0},

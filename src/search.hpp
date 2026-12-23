@@ -30,6 +30,8 @@ struct Coordinates {
 };
 struct Word { std::wstring text; Box bounds; unsigned line{}; };
 struct Match { Box bounds; std::vector<Box> regions; };
+// Half-open span in SearchIndex's normalized text (see SearchIndex::text()).
+struct TextSpan { size_t begin{}, end{}; };
 
 inline bool whitespace(wchar_t c) {
     WORD type{};
@@ -113,26 +115,41 @@ public:
         }
     }
     size_t wordCount() const { return spans_.size(); }
-    std::vector<Match> find(const std::wstring& query) const {
+    const std::wstring& text() const { return text_; }
+    // Occurrences in normalized text, before any geometry is involved. Callers that only need
+    // spans (document grading, navigation, copying) do not pay for box unions.
+    std::vector<TextSpan> findSpans(const std::wstring& query) const {
+        std::vector<TextSpan> results;
         const auto needle = normalize(query);
-        std::vector<Match> results;
         if (needle.empty()) return results;
         size_t pos = 0;
         while ((pos = text_.find(needle, pos)) != std::wstring::npos) {
-            const size_t end = pos + needle.size();
-            auto first = std::lower_bound(spans_.begin(), spans_.end(), pos,
-                [](const Span& span, size_t offset) { return span.end <= offset; });
-            Match match{};
-            unsigned line = 0;
-            for (auto it = first; it != spans_.end() && it->begin < end; ++it) {
-                if (match.regions.empty()) { match.bounds = it->box; line = it->line; }
-                else match.bounds = unite(match.bounds, it->box);
-                if (!match.regions.empty() && line == it->line)
-                    match.regions.back() = unite(match.regions.back(), it->box);
-                else { match.regions.push_back(it->box); line = it->line; }
-            }
+            results.push_back({pos, pos + needle.size()});
+            pos += needle.size();
+        }
+        return results;
+    }
+    // Highlight geometry for one normalized span. An empty Match means the span touched no word.
+    Match geometry(const TextSpan& span) const {
+        Match match{};
+        if (span.begin >= span.end) return match;
+        auto first = std::lower_bound(spans_.begin(), spans_.end(), span.begin,
+            [](const Span& span, size_t offset) { return span.end <= offset; });
+        unsigned line = 0;
+        for (auto it = first; it != spans_.end() && it->begin < span.end; ++it) {
+            if (match.regions.empty()) { match.bounds = it->box; line = it->line; }
+            else match.bounds = unite(match.bounds, it->box);
+            if (!match.regions.empty() && line == it->line)
+                match.regions.back() = unite(match.regions.back(), it->box);
+            else { match.regions.push_back(it->box); line = it->line; }
+        }
+        return match;
+    }
+    std::vector<Match> find(const std::wstring& query) const {
+        std::vector<Match> results;
+        for (const auto& span : findSpans(query)) {
+            Match match = geometry(span);
             if (!match.regions.empty()) results.push_back(std::move(match));
-            pos = end;
         }
         return results;
     }
