@@ -43,6 +43,10 @@ try {
         & $compiler.Source @common tests\desktop_workflow.cpp -o build\desktop-workflow.exe -s @libraries
         if ($LASTEXITCODE -ne 0) { throw 'Desktop workflow probe compilation failed.' }
     }
+    if (Test-Path -LiteralPath 'tests\native_workflow.cpp') {
+        & $compiler.Source @common tests\native_workflow.cpp -o build\native-workflow.exe -s @libraries
+        if ($LASTEXITCODE -ne 0) { throw 'Native workflow probe compilation failed.' }
+    }
     if ($Test) {
         & '.\build\search-tests.exe'
         if ($LASTEXITCODE -ne 0) { throw 'Search tests failed.' }

@@ -17,6 +17,14 @@ struct MoveOutcome {
     std::vector<Box> regions;
 };
 
+// A candidate occurrence for a directional move, before its reveal is confirmed.
+struct Proposal {
+    std::optional<Hit> hit;
+    std::size_t index{};  // current selected index when boundary; candidate index otherwise
+    bool wrapped{};
+    bool boundary{};
+};
+
 // Directional selection over a reading-order hit list. Selection only moves after the target is
 // verified; a failed reveal keeps the last confirmed occurrence. Wrapping is allowed only when
 // the caller established complete coverage.
@@ -46,16 +54,12 @@ public:
         return true;
     }
 
-    // `direction` > 0 selects the next hit in reading order; < 0 selects the previous. `reveal`
-    // confirms the candidate and returns its current geometry; it is the only authority that can
-    // move the selection.
-    template<class Reveal>
-    MoveOutcome move(int direction, Reveal&& reveal) {
-        MoveOutcome outcome;
-        outcome.index = selectedIndex();
-        outcome.selected = selected();
-        if (hits_.empty() || direction == 0) { outcome.boundary = true; return outcome; }
-
+    // Picks the candidate for a directional move without revealing it. The selection only changes
+    // through commit() after the candidate has been verified.
+    Proposal propose(int direction) const {
+        Proposal proposal;
+        proposal.index = selectedIndex();
+        if (hits_.empty() || direction == 0) { proposal.boundary = true; return proposal; }
         const std::size_t count = hits_.size();
         std::size_t candidate = 0;
         bool wrap = false;
@@ -66,25 +70,49 @@ public:
             if (direction > 0) {
                 if (current + 1 < count) candidate = current + 1;
                 else if (complete_) { candidate = 0; wrap = true; }
-                else { outcome.boundary = true; return outcome; }
+                else { proposal.boundary = true; return proposal; }
             } else {
                 if (current > 0) candidate = current - 1;
                 else if (complete_) { candidate = count - 1; wrap = true; }
-                else { outcome.boundary = true; return outcome; }
+                else { proposal.boundary = true; return proposal; }
             }
         }
+        proposal.hit = hits_[candidate];
+        proposal.index = candidate;
+        proposal.wrapped = wrap;
+        return proposal;
+    }
 
-        RevealResult result = reveal(hits_[candidate]);
+    // Commits a verified candidate. Returns false for an unknown index.
+    bool commit(std::size_t index) {
+        if (index >= hits_.size()) return false;
+        selection_ = index;
+        return true;
+    }
+
+    // `direction` > 0 selects the next hit in reading order; < 0 selects the previous. `reveal`
+    // confirms the candidate and returns its current geometry; it is the only authority that can
+    // move the selection.
+    template<class Reveal>
+    MoveOutcome move(int direction, Reveal&& reveal) {
+        MoveOutcome outcome;
+        outcome.index = selectedIndex();
+        outcome.selected = selected();
+        if (hits_.empty() || direction == 0) { outcome.boundary = true; return outcome; }
+
+        const Proposal proposal = propose(direction);
+        if (proposal.boundary) { outcome.boundary = true; return outcome; }
+        RevealResult result = reveal(*proposal.hit);
         if (!result.confirmed) {
             outcome.failed = true;
             outcome.error = result.error;
             return outcome;  // last confirmed selection stays intact
         }
-        selection_ = candidate;
+        commit(proposal.index);
         outcome.moved = true;
-        outcome.wrapped = wrap;
-        outcome.index = candidate;
-        outcome.selected = hits_[candidate];
+        outcome.wrapped = proposal.wrapped;
+        outcome.index = proposal.index;
+        outcome.selected = proposal.hit;
         outcome.regions = std::move(result.regions);
         return outcome;
     }

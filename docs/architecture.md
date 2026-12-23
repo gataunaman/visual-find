@@ -45,6 +45,7 @@ The three-dot grip and noninteractive parts of the floating window return the na
 | `src/document.hpp` | Pure document model: blocks, locators, normalized hit spans, source-boundary maps, and reading-order block search. |
 | `src/document_reader.hpp` | Provider interface for reading searchable blocks and revealing a hit. |
 | `src/reveal.hpp` | Directional selection over reading-order hits: commits only confirmed reveals, preserves selection on failure, wraps only with complete coverage. |
+| `src/native_reader.hpp` | TextPattern provider: reads a document as line blocks, locates character-unit ranges, scrolls an occurrence into view, verifies its text, and returns fresh clipped bounding rectangles. |
 | `src/session.hpp` | Pure session lifetime: target identity, focus state, session/layout/frame/query revisions, navigation cancellation, and late-result acceptance. |
 | `src/overlay.hpp` | Click-through, non-activating, topmost layered window and premultiplied BGRA highlight rendering. |
 | `src/app.manifest` | Per-monitor V2 DPI awareness, x64 identity, and execution with the caller's privileges. |
@@ -70,7 +71,9 @@ Search uses `std::wstring::find` and advances to the end of each occurrence, pro
 
 The overlay uses physical-resolution, four-byte-per-pixel pixels within the padded union of the matches, clipped to the selected monitor. It allocates a surface when matches exist and reuses it when its dimensions remain the same. Each render clears that surface, draws yellow match rectangles and a blue selected rectangle, then submits it with `UpdateLayeredWindow` at the corresponding desktop origin. Its transparent and non-activating styles pass input through. Refresh releases old highlights before capture. Search-bar capture exclusion lasts only until pixels are copied, including restoration on failure or dismissal; highlights are not capture-excluded. Normal screenshots can therefore show the completed search.
 
-The selected result is represented by an index into the match vector. Enter and Shift+Enter change it with wraparound and repaint; they do not move the pointer, scroll a target application, or interact with its document model.
+The selected result is an index into the visible match vector. Enter and Shift+Enter change it with wraparound and repaint; they do not move the pointer, scroll a target application, or interact with its document model.
+
+When the text lane finds a UI Automation `TextPattern` `Document` in a non-browser target (for example Notepad), it also extracts the document as line blocks in the background. The UI indexes those blocks and, once a query has document hits, shows `selected / total` and routes Enter/Shift+Enter through the directional navigator. The worker clones the text range, moves its endpoints in character units (a CRLF counts as one unit), compares the range text with the intended occurrence, calls `ScrollIntoView`, waits briefly, and returns fresh bounding rectangles clipped to both the target window and the searched monitor. Only a confirmed reveal commits the new selection; a failed reveal leaves the previous selection and highlights intact. A successful reveal starts an automatic refresh so the visible OCR highlights follow the scrolled view. Query edits, pausing and closing invalidate any pending reveal.
 
 ## Lifetime and concurrency
 

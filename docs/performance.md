@@ -42,6 +42,8 @@ The search tests also passed exact desktop-label merging, suppression of incorre
 
 The desktop benchmark passed local capture/OCR, word and phrase boxes, wrapped phrases, real Ctrl+Shift+F delivery while its fixture was focused, input-through overlay behavior, Enter/previous navigation, cached typing, refresh, capture exclusion, Escape/focus restoration, target-click session persistence, pause on unrelated focus with the query retained, resume on returning to the target, display-change dismissal, stale-result rejection, and normal process exit. The display-change check injects the notification; it does not physically disconnect a monitor.
 
+The native workflow check passed with a 100-row Notepad document whose rows 8, 48 and 86 share the label `Automatic`. Only row 8 started visible. Typing `automatic` reported `1 / 3`; Enter revealed row 48 (`2 / 3`) and row 86 (`3 / 3`); Shift+Enter returned to row 48 then row 8; a further forward step wrapped back to row 48 and row 8. An independent TextPattern probe confirmed after each step that the expected occurrence had current bounds inside the Notepad window and monitor, was not covered, and that the other labelled rows were off-screen. The search bar kept foreground and edit focus throughout, highlights returned after each reveal, and Escape exited the session cleanly.
+
 The application checks passed on visible fixtures in Chrome, Edge, Edge's PDF viewer, Notepad, VS Code, a raster image, and a paused video frame. Each recognized three case-varied occurrences of `algorithm`, one `binary search` phrase, and one `Hello World` phrase. Windows Settings passed a separate check for visible Settings-related terms; it does not contain the fixed fixture phrases. Application-specific outcomes and their capture/OCR timings are recorded in [application-test-results.json](application-test-results.json). These checks capture visible test windows and exercise OCR; the separate desktop benchmark exercises the app's hotkey, interface, and lifecycle. A partial recognition or unavailable fixture is recorded rather than treated as a pass. Small editor text can be misrecognized even when other words and phrases match.
 
 ## Reproduce
@@ -51,6 +53,7 @@ Exit Visual Find before running the benchmark from the source project root on an
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Test
 .\build\VisualFind.Bench.exe
+.\build\native-workflow.exe
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\app_matrix.ps1
 ```
 

@@ -5,6 +5,7 @@ All notable changes are documented here. Format based on [Keep a Changelog](http
 ## [Unreleased]
 
 ### Added
+- Off-screen navigation in non-browser desktop text editors that expose a UI Automation `TextPattern` document (such as Notepad): Enter and Shift+Enter scroll the next or previous occurrence into view, verify its text and fresh bounds, and keep the last confirmed selection when a reveal fails.
 - Exact text from the application itself (UI Automation): browsers and other apps are searchable at any zoom, including pages whose text is too small for OCR. Highlights follow the real word positions in the pixels.
 - `--no-page-text` option.
 - OCR runs on several horizontal strips at once (about 1.6-1.9x faster), and shows its first result before any enlarged second pass.
