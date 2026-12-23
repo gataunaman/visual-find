@@ -7,6 +7,7 @@
 #include "document_reader.hpp"
 #include "reveal.hpp"
 #include "native_reader.hpp"
+#include "progress.hpp"
 #include <commctrl.h>
 #include <shellapi.h>
 #include <dwmapi.h>
@@ -350,13 +351,13 @@ class Application {
             documentIndex_.reset();
             documentHits_.clear();
             navigator_.clear();
-            if (ready_) render();
+            if (ready_) updateSearch(); else render();
             return;
         }
         const auto previous = navigator_.selected();
         documentIndex_ = std::make_unique<vf::DocumentIndex>(std::move(message.blocks));
         recomputeDocumentHits(previous);
-        render();
+        if (ready_) updateSearch(); else render();
     }
     void navigateDocument(int direction) {
         if (!documentIndex_ || documentHits_.empty()) return;
@@ -507,9 +508,19 @@ class Application {
         std::wstring state;
         if (text.empty()) state = L"Type to find text on this monitor.";
         else if (matches_.empty()) state = L"No matches. Try a shorter phrase or refresh the screen.";
-        if (!documentHits_.empty())
-            state = std::to_wstring(documentHits_.size()) +
-                    (documentHits_.size() == 1 ? L" match in the document" : L" matches in the document");
+        if (!documentHits_.empty()) {
+            if (!loading_) {
+                vf::ProgressSnapshot snapshot;
+                snapshot.confirmedHits = documentHits_.size();
+                if (navigator_.hasSelection()) snapshot.selectedOrdinal = navigator_.selectedIndex() + 1;
+                snapshot.direction = vf::SearchDirection::Down;
+                snapshot.stop = vf::StopReason::Complete;
+                state = vf::formatProgress(snapshot);
+            } else {
+                state = std::to_wstring(documentHits_.size()) +
+                        (documentHits_.size() == 1 ? L" match in the document" : L" matches in the document");
+            }
+        }
         if (loading_) state = state.empty() ? L"Reading more text..." : state + L" Still reading...";
         setStatus(state.empty() ? std::wstring(keys) : state + L"\n" + keys);
     }
