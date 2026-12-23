@@ -117,24 +117,26 @@ public:
                 result.error = L"Cannot access the target window";
                 return result;
             }
-            detail::Com<IUIAutomationCondition> any;
-            if (FAILED(automation_->CreateTrueCondition(any.put())) || !any) {
-                result.error = L"Cannot query the target window";
+            VARIANT documentType{};
+            documentType.vt = VT_I4;
+            documentType.lVal = UIA_DocumentControlTypeId;
+            detail::Com<IUIAutomationCondition> documents;
+            if (FAILED(automation_->CreatePropertyCondition(UIA_ControlTypePropertyId, documentType,
+                                                            documents.put())) || !documents) {
+                result.error = L"Cannot query document providers";
                 return result;
             }
             detail::Com<IUIAutomationElementArray> found;
-            if (FAILED(root->FindAll(TreeScope_Descendants, any.get(), found.put())) || !found) {
-                result.error = L"Cannot enumerate the target window";
+            if (FAILED(root->FindAll(TreeScope_Descendants, documents.get(), found.put())) || !found) {
+                result.error = L"Cannot enumerate document providers";
                 return result;
             }
             int count{};
             found->get_Length(&count);
-            count = std::min(count, 6000);
+            count = std::min(count, 128);
             for (int i = 0; i < count && !document_; ++i) {
                 detail::Com<IUIAutomationElement> item;
                 if (FAILED(found->GetElement(i, item.put())) || !item) continue;
-                CONTROLTYPEID type{};
-                if (FAILED(item->get_CurrentControlType(&type)) || type != UIA_DocumentControlTypeId) continue;
                 detail::Com<IUIAutomationTextPattern> pattern;
                 if (FAILED(item->GetCurrentPatternAs(UIA_TextPatternId, IID_IUIAutomationTextPattern,
                                                      reinterpret_cast<void**>(pattern.put()))) || !pattern)

@@ -7,6 +7,7 @@
 #include "document_reader.hpp"
 #include "reveal.hpp"
 #include "native_reader.hpp"
+#include "control_reader.hpp"
 #include "progress.hpp"
 #include <commctrl.h>
 #include <shellapi.h>
@@ -714,10 +715,13 @@ class Application {
         {
             std::unique_ptr<vf::AccessibleText> reader;
             std::unique_ptr<vf::NativeTextReader> native;
+            std::unique_ptr<vf::NativeControlReader> controls;
+            int provider = 0;  // 0 = none, 1 = TextPattern document, 2 = named controls
             try {
                 if (options_.pageText) {
                     reader = std::make_unique<vf::AccessibleText>();
                     native = std::make_unique<vf::NativeTextReader>();
+                    controls = std::make_unique<vf::NativeControlReader>();
                 }
             } catch (...) {}
             for (;;) {
@@ -743,7 +747,8 @@ class Application {
                 if (work == 2) {
                     vf::RevealResult revealResult;
                     try {
-                        if (native) revealResult = native->reveal(revealJob.hit);
+                        if (provider == 1 && native) revealResult = native->reveal(revealJob.hit);
+                        else if (provider == 2 && controls) revealResult = controls->reveal(revealJob.hit);
                         else revealResult.error = L"Text reader is disabled";
                     } catch (...) { revealResult.error = L"The reveal request failed"; }
                     if (revealJob.revision.session == token_.load()) {
@@ -758,10 +763,22 @@ class Application {
                     auto read = std::make_unique<DocumentRead>();
                     read->revision = documentJob.revision;
                     try {
+                        provider = 0;
                         if (native) {
                             auto result = native->read(documentJob.target, documentJob.monitor);
-                            read->supported = result.supported;
-                            read->blocks = std::move(result.blocks);
+                            if (result.supported) {
+                                provider = 1;
+                                read->supported = true;
+                                read->blocks = std::move(result.blocks);
+                            }
+                        }
+                        if (provider == 0 && controls) {
+                            auto result = controls->read(documentJob.target, documentJob.monitor);
+                            if (result.supported) {
+                                provider = 2;
+                                read->supported = true;
+                                read->blocks = std::move(result.blocks);
+                            }
                         }
                     } catch (...) { /* visible search still works */ }
                     if (documentJob.revision.session == token_.load()) post(DocumentMessage, std::move(read));

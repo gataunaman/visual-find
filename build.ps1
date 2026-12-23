@@ -43,6 +43,18 @@ try {
         & $compiler.Source @common tests\targeting_tests.cpp -o build\targeting-tests.exe -lnormaliz -luser32
         if ($LASTEXITCODE -ne 0) { throw 'Targeting test compilation failed.' }
     }
+    if (Test-Path -LiteralPath 'tests\control_reader_tests.cpp') {
+        & $compiler.Source @common tests\control_reader_tests.cpp -o build\control-reader-tests.exe -lnormaliz -luser32 -lcomctl32 -lole32 -loleaut32 -luuid -lgdi32
+        if ($LASTEXITCODE -ne 0) { throw 'Control reader test compilation failed.' }
+    }
+    if (Test-Path -LiteralPath 'tests\alignment_tests.cpp') {
+        & $compiler.Source @common tests\alignment_tests.cpp -o build\alignment-tests.exe
+        if ($LASTEXITCODE -ne 0) { throw 'Alignment test compilation failed.' }
+    }
+    if (Test-Path -LiteralPath 'tests\scan_tests.cpp') {
+        & $compiler.Source @common tests\scan_tests.cpp -o build\scan-tests.exe -lnormaliz -luser32
+        if ($LASTEXITCODE -ne 0) { throw 'Scan test compilation failed.' }
+    }
     if (Test-Path -LiteralPath 'tests\benchmark.cpp') {
         & $compiler.Source @common tests\benchmark.cpp build\resources.o -o build\VisualFind.Bench.exe -s @libraries
         if ($LASTEXITCODE -ne 0) { throw 'Benchmark compilation failed.' }
@@ -58,6 +70,10 @@ try {
     if (Test-Path -LiteralPath 'tests\native_workflow.cpp') {
         & $compiler.Source @common tests\native_workflow.cpp -o build\native-workflow.exe -s @libraries
         if ($LASTEXITCODE -ne 0) { throw 'Native workflow probe compilation failed.' }
+    }
+    if (Test-Path -LiteralPath 'tests\control_workflow.cpp') {
+        & $compiler.Source @common tests\control_workflow.cpp -o build\control-workflow.exe -s @libraries
+        if ($LASTEXITCODE -ne 0) { throw 'Control workflow probe compilation failed.' }
     }
     if ($Test) {
         & '.\build\search-tests.exe'
@@ -75,6 +91,18 @@ try {
         if (Test-Path -LiteralPath '.\build\targeting-tests.exe') {
             & '.\build\targeting-tests.exe'
             if ($LASTEXITCODE -ne 0) { throw 'Targeting tests failed.' }
+        }
+        if (Test-Path -LiteralPath '.\build\control-reader-tests.exe') {
+            & '.\build\control-reader-tests.exe'
+            if ($LASTEXITCODE -ne 0) { throw 'Control reader tests failed.' }
+        }
+        if (Test-Path -LiteralPath '.\build\alignment-tests.exe') {
+            & '.\build\alignment-tests.exe'
+            if ($LASTEXITCODE -ne 0) { throw 'Alignment tests failed.' }
+        }
+        if (Test-Path -LiteralPath '.\build\scan-tests.exe') {
+            & '.\build\scan-tests.exe'
+            if ($LASTEXITCODE -ne 0) { throw 'Scan tests failed.' }
         }
     }
     if ($Package) {
