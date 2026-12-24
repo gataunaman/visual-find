@@ -21,6 +21,11 @@ public:
     Com() = default;
     Com(const Com&) = delete;
     Com& operator=(const Com&) = delete;
+    Com(Com&& other) noexcept : pointer_(other.detach()) {}
+    Com& operator=(Com&& other) noexcept {
+        if (this != &other) attach(other.detach());
+        return *this;
+    }
     ~Com() { if (pointer_) pointer_->Release(); }
     T** put() { if (pointer_) { pointer_->Release(); pointer_ = nullptr; } return &pointer_; }
     T* get() const { return pointer_; }

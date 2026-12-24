@@ -9,6 +9,9 @@
 #include "native_reader.hpp"
 #include "control_reader.hpp"
 #include "progress.hpp"
+#include "merge.hpp"
+#include "targeting.hpp"
+#include "pane_discovery.hpp"
 #include <commctrl.h>
 #include <shellapi.h>
 #include <dwmapi.h>
@@ -20,13 +23,15 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <unordered_map>
 
 namespace {
 constexpr UINT CapturedMessage = WM_APP + 1, FinishedMessage = WM_APP + 2;
 constexpr UINT TrayMessage = WM_APP + 3, ScrollMessage = WM_APP + 4, FocusMessage = WM_APP + 5;
 constexpr UINT DocumentMessage = WM_APP + 6, RevealMessage = WM_APP + 7;
 constexpr UINT_PTR ScrollDebounceTimer = 10, ScrollMaxTimer = 11;
-constexpr int SearchId = 100, PreviousId = 101, NextId = 102, RefreshId = 103, CloseId = 104;
+constexpr int SearchId = 100, PreviousId = 101, NextId = 102, RefreshId = 103, CloseId = 104,
+              StopId = 105;
 constexpr int TraySearchId = 201, TrayExitId = 202;
 struct Options {
     UINT modifiers = MOD_CONTROL | MOD_SHIFT, key = 'F';
@@ -72,9 +77,15 @@ struct Job { vf::SessionRevision revision; HMONITOR monitor; vf::Clock::time_poi
 struct Captured { vf::SessionRevision revision; vf::Coordinates coordinates; double captureMs; };
 struct DocumentReadCommand { vf::SessionRevision revision; HWND target; RECT monitor; };
 struct RevealCommand { vf::SessionRevision revision; uint64_t request; vf::Hit hit; };
-struct DocumentRead { vf::SessionRevision revision; bool supported{}; std::vector<vf::Block> blocks; };
+struct DocumentRead {
+    vf::SessionRevision revision;
+    bool supported{};
+    bool partial{};
+    std::vector<vf::Block> blocks;
+    std::vector<std::vector<vf::Box>> regions;  // parallel to blocks when known
+};
 struct RevealReply { vf::SessionRevision revision; uint64_t request{}; vf::RevealResult result; };
-struct PendingMove { uint64_t request{}; std::size_t index{}; bool wrapped{}; };
+struct PendingMove { uint64_t request{}; std::size_t index{}; bool wrapped{}; int direction{}; };
 // One lane's result for a session. The OCR lane may send a partial result (`final` false) before its
 // last; the text lane (accessibility and desktop labels) sends exactly one.
 struct Finished {
@@ -95,7 +106,7 @@ std::wstring wide(const std::string& text) {
 class Application {
     HINSTANCE instance_{};
     Options options_;
-    HWND window_{}, edit_{}, count_{}, status_{}, previous_{}, next_{}, refresh_{}, close_{};
+    HWND window_{}, edit_{}, count_{}, status_{}, previous_{}, next_{}, refresh_{}, close_{}, stop_{};
     HWND originalWindow_{};
     HMONITOR monitor_{};
     bool scrollMaxArmed_{};
@@ -116,6 +127,17 @@ class Application {
     std::unique_ptr<vf::DocumentIndex> documentIndex_;
     std::vector<vf::Hit> documentHits_;
     vf::Navigator navigator_;
+    std::vector<vf::Occurrence> mergedOccurrences_;
+    std::vector<vf::Word> mergedVisualWords_;
+    std::unordered_map<vf::Id, std::vector<vf::Box>> documentRegions_;
+    bool documentPartial_{};
+    vf::PaneDiscoveryResult paneDiscovery_;
+    std::size_t paneChoice_{};
+    bool paneAvailable_{};
+    vf::TargetRevisionTracker targetTracker_;
+    bool targetObserved_{};
+    POINT discoveryPoint_{};
+    std::wstring notice_;  // failure/stop notice that background refreshes must not overwrite
     bool navigating_{};
     uint64_t navigationRequest_{};
     PendingMove pendingMove_{};
@@ -176,6 +198,7 @@ class Application {
             if (message == WM_KEYDOWN) {
                 if (w == VK_ESCAPE) { app->closeSession(); return 0; }
                 if (w == VK_F5) { app->refreshPixels(); return 0; }
+                if (w == VK_F6) { app->cyclePane(); return 0; }
                 if (w == VK_TAB) {
                     const HWND next = GetNextDlgTabItem(app->window_, window, GetKeyState(VK_SHIFT) < 0);
                     if (next) SetFocus(next);
@@ -212,7 +235,7 @@ class Application {
         smallFont_ = CreateFontW(-px(12),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
                                  OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,
                                  DEFAULT_PITCH,L"Segoe UI");
-        for (HWND child : {edit_,count_,previous_,next_,refresh_,close_})
+        for (HWND child : {edit_,count_,previous_,next_,refresh_,close_,stop_})
             SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(font_), TRUE);
         SendMessageW(status_, WM_SETFONT, reinterpret_cast<WPARAM>(smallFont_), TRUE);
         if (oldFont) DeleteObject(oldFont);
@@ -223,7 +246,8 @@ class Application {
         MoveWindow(next_,px(452),px(12),px(32),px(36),TRUE);
         MoveWindow(refresh_,px(486),px(12),px(32),px(36),TRUE);
         MoveWindow(close_,px(520),px(12),px(32),px(36),TRUE);
-        MoveWindow(status_,px(18),px(61),px(532),px(38),TRUE);
+        MoveWindow(status_,px(18),px(61),px(458),px(38),TRUE);
+        MoveWindow(stop_,px(486),px(67),px(66),px(26),TRUE);
         RECT rect{}; GetClientRect(window_, &rect);
         SetWindowRgn(window_, CreateRoundRectRgn(0,0,rect.right+1,rect.bottom+1,px(14),px(14)), TRUE);
     }
@@ -310,7 +334,7 @@ class Application {
         const HWND at = WindowFromPoint(point);
         if ((at && GetAncestor(at, GA_ROOT) == window_) ||
             MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) != monitor_) return;
-        session_.cancelNavigation();  // manual interference stops pending movement
+        cancelPendingReveal();  // manual interference stops pending movement
         overlay_->hide();  // highlights are stale as soon as content moves
         SetTimer(window_, ScrollDebounceTimer, 200, nullptr);
         if (!scrollMaxArmed_) { scrollMaxArmed_ = true; SetTimer(window_, ScrollMaxTimer, 1000, nullptr); }
@@ -323,6 +347,12 @@ class Application {
         navigator_.clear();
         navigating_ = false;
         pendingMove_ = {};
+        documentRegions_.clear();
+        documentPartial_ = false;
+        mergedOccurrences_.clear();
+        mergedVisualWords_.clear();
+        notice_.clear();
+        ShowWindow(stop_, SW_HIDE);
         std::lock_guard lock(mutex_);
         pendingDocument_.reset();
         pendingReveal_.reset();
@@ -330,14 +360,53 @@ class Application {
     void cancelPendingReveal() {
         navigating_ = false;
         pendingMove_ = {};
+        session_.cancelNavigation();
+        ShowWindow(stop_, SW_HIDE);
         std::lock_guard lock(mutex_);
         pendingReveal_.reset();
+    }
+    void stopMovement() {
+        if (!session_.active()) return;
+        session_.cancelNavigation();
+        cancelPendingReveal();
+        if (session_.phase() == vf::SessionPhase::Running) {
+            notice_ = L"Movement stopped; the current selection stays.";
+            setStatus(notice_ + L"\nEnter next   |   Shift+Enter previous   |   Esc close");
+            render();
+        }
+    }
+    // One query over both visible pixels and structured providers. Merged occurrences keep exact
+    // provider spelling/geometry and carry provider locators followed by visual locators.
+    void recomputeMerged() {
+        const auto text = query();
+        mergedOccurrences_.clear();
+        if (!session_.active() || text.empty()) return;
+        std::vector<vf::VisualSource> visuals;
+        if (!mergedVisualWords_.empty()) {
+            vf::VisualSource source;
+            source.pane = 1; source.segment = 1; source.anchor = 1;
+            source.words = mergedVisualWords_;
+            visuals.push_back(std::move(source));
+        }
+        std::vector<vf::StructuredOccurrence> structured;
+        if (documentIndex_) {
+            for (const auto& hit : documentHits_) {
+                const auto* block = documentIndex_->block(hit.block);
+                if (!block) continue;
+                std::vector<vf::Box> regions;
+                if (const auto found = documentRegions_.find(hit.block); found != documentRegions_.end())
+                    regions = found->second;
+                structured.push_back(vf::structuredOccurrence(*block, hit, std::move(regions)));
+            }
+        }
+        mergedOccurrences_ = vf::mergeOccurrences(text, visuals, structured);
     }
     void recomputeDocumentHits(std::optional<vf::Hit> preserve) {
         const auto text = query();
         documentHits_ = documentIndex_ ? documentIndex_->find(text) : std::vector<vf::Hit>{};
         if (documentHits_.empty()) {
             navigator_.setHits({});
+            recomputeMerged();
             return;
         }
         std::optional<std::size_t> initial;
@@ -345,41 +414,186 @@ class Application {
             for (std::size_t i = 0; i < documentHits_.size(); ++i)
                 if (documentHits_[i] == *preserve) { initial = i; break; }
         }
-        navigator_.setHits(documentHits_, initial, true);
+        navigator_.setHits(documentHits_, initial, !documentPartial_);
+        if (documentPartial_) {
+            for (std::size_t boundary = 0; boundary + 1 < documentHits_.size(); ++boundary)
+                navigator_.markGap(boundary);
+        }
+        recomputeMerged();
     }
     void applyDocumentResult(DocumentRead& message) {
         if (!message.supported) {
             documentIndex_.reset();
             documentHits_.clear();
             navigator_.clear();
+            documentRegions_.clear();
+            documentPartial_ = false;
+            mergedOccurrences_.clear();
             if (ready_) updateSearch(); else render();
             return;
         }
         const auto previous = navigator_.selected();
         documentIndex_ = std::make_unique<vf::DocumentIndex>(std::move(message.blocks));
+        documentRegions_.clear();
+        const auto& blocks = documentIndex_->blocks();
+        for (std::size_t i = 0; i < blocks.size() && i < message.regions.size(); ++i)
+            if (!message.regions[i].empty()) documentRegions_[blocks[i].id] = message.regions[i];
+        documentPartial_ = message.partial;
         recomputeDocumentHits(previous);
-        if (ready_) updateSearch(); else render();
+        if (ready_) updateSearch(); else { recomputeMerged(); render(); }
     }
     void navigateDocument(int direction) {
         if (!documentIndex_ || documentHits_.empty()) return;
-        if (navigating_ && session_.navigationCurrent(navigationRequest_)) return;
-        navigating_ = false;
+        notice_.clear();
+        if (navigating_ && session_.navigationCurrent(navigationRequest_)) {
+            if (pendingMove_.direction == direction) return;  // coalesce repeated keypresses
+            cancelPendingReveal();  // direction reversal cancels forward exploration immediately
+        } else if (navigating_) {
+            cancelPendingReveal();
+        }
+        const std::size_t currentIndex = navigator_.selectedIndex();
         const auto proposal = navigator_.propose(direction);
         if (proposal.boundary || !proposal.hit) {
-            setStatus(L"No further occurrence in the document index.\nEnter next   |   Shift+Enter previous   |   Esc close");
+            ShowWindow(stop_, SW_HIDE);
+            notice_ = L"No further occurrence in the document index.";
+            setStatus(notice_ + L"\nEnter next   |   Shift+Enter previous   |   Esc close");
             return;
+        }
+        const bool jumpToKnown = proposal.jumpToKnown;
+        if (proposal.unexploredGap) {
+            const auto gaps = navigator_.gaps();
+            for (std::size_t boundary : gaps) {
+                if (direction > 0 && boundary >= currentIndex && boundary < proposal.index)
+                    navigator_.inspectGap(boundary);
+                else if (direction < 0 && boundary >= proposal.index && boundary < currentIndex)
+                    navigator_.inspectGap(boundary);
+            }
         }
         const auto request = session_.requestNavigation();
         if (!request) return;
         navigationRequest_ = request;
-        pendingMove_ = PendingMove{request, proposal.index, proposal.wrapped};
+        pendingMove_ = PendingMove{request, proposal.index, proposal.wrapped, direction};
         navigating_ = true;
-        setStatus(L"Revealing the occurrence...\nEsc close");
+        ShowWindow(stop_, SW_SHOW);
+        setStatus((jumpToKnown ? std::wstring(L"Jump to known result - revealing the occurrence...")
+                               : std::wstring(L"Revealing the occurrence...")) +
+                  L"\nStop cancels movement   |   Esc close");
         {
             std::lock_guard lock(mutex_);
             pendingReveal_ = RevealCommand{session_.revision(), request, *proposal.hit};
         }
         textCondition_.notify_one();
+    }
+    vf::TargetIdentity baseTargetIdentity() const {
+        vf::TargetIdentity identity;
+        if (originalWindow_) {
+            DWORD process{};
+            GetWindowThreadProcessId(originalWindow_, &process);
+            identity.process = process;
+            identity.window = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(originalWindow_));
+            identity.panes.levels.push_back(identity.window ? identity.window : 1);
+            identity.element = identity.window;
+        }
+        return identity;
+    }
+    vf::TargetIdentity currentPaneIdentity() const {
+        if (paneAvailable_ && !paneDiscovery_.panes.empty() &&
+            paneChoice_ < paneDiscovery_.chain.size()) {
+            vf::TargetIdentity identity = paneDiscovery_.identity;
+            identity.panes = paneDiscovery_.panes[paneDiscovery_.chain[paneChoice_]].path;
+            identity.element = paneDiscovery_.panes[paneDiscovery_.chain[paneChoice_]].element;
+            return identity;
+        }
+        return baseTargetIdentity();
+    }
+    std::optional<vf::Box> currentPaneOutline() const {
+        if (!paneAvailable_ || paneChoice_ >= paneDiscovery_.chain.size()) return std::nullopt;
+        const auto index = paneDiscovery_.chain[paneChoice_];
+        if (index >= paneDiscovery_.panes.size()) return std::nullopt;
+        return paneDiscovery_.panes[index].desktop;
+    }
+    // Resolves the element beneath the pointer before the search bar takes focus, recording pane
+    // bounds, roles, text and scroll support. The target identity includes the pane path so a
+    // tab/pane replacement opens a fresh target revision.
+    void openPaneDiscovery() {
+        paneAvailable_ = false;
+        paneDiscovery_ = {};
+        paneChoice_ = 0;
+        targetTracker_ = {};
+        targetObserved_ = false;
+        if (!originalWindow_ || !IsWindow(originalWindow_)) return;
+        POINT cursor{};
+        if (!GetCursorPos(&cursor)) return;
+        discoveryPoint_ = cursor;
+        const HMONITOR monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+        const RECT area = vf::monitorInfo(monitor).rcMonitor;
+        const vf::Box visible{double(area.left), double(area.top),
+                              double(area.right - area.left), double(area.bottom - area.top)};
+        const auto target = targetIdentity(originalWindow_);
+        paneDiscovery_ = vf::discoverPanesAt(originalWindow_, cursor, visible, target);
+        if (paneDiscovery_.supported && !paneDiscovery_.chain.empty()) {
+            paneAvailable_ = true;
+            paneChoice_ = 0;
+            targetTracker_.observe(paneDiscovery_.identity);
+        } else {
+            targetTracker_.observe(baseTargetIdentity());
+        }
+        targetObserved_ = true;
+    }
+    void recheckTargetPanes() {
+        if (!session_.active() || exiting_ || !originalWindow_) return;
+        if (discoveryPoint_.x == 0 && discoveryPoint_.y == 0) {
+            if (!GetCursorPos(&discoveryPoint_)) return;
+        }
+        const POINT cursor = discoveryPoint_;
+        const HMONITOR monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+        const RECT area = vf::monitorInfo(monitor).rcMonitor;
+        const vf::Box visible{double(area.left), double(area.top),
+                              double(area.right - area.left), double(area.bottom - area.top)};
+        auto observed = vf::discoverPanesAt(originalWindow_, cursor, visible,
+                                            targetIdentity(originalWindow_));
+        if (!observed.supported || observed.chain.empty()) return;  // pointer left target; keep state
+        const vf::TargetIdentity previous = paneAvailable_ ? paneDiscovery_.identity
+                                                           : baseTargetIdentity();
+        const vf::TargetIdentity observedIdentity = observed.identity;
+        if (targetObserved_ && observedIdentity == previous) {
+            // Same identity: keep the current selected ancestor choice if any.
+            return;
+        }
+        paneDiscovery_ = std::move(observed);
+        paneAvailable_ = true;
+        paneChoice_ = 0;
+        const auto check = targetTracker_.observe(observedIdentity);
+        if (targetObserved_ && check.freshRevision) {
+            if (check.change == vf::TargetChange::ProcessChanged ||
+                check.change == vf::TargetChange::WindowChanged) { closeSession(); return; }
+            // Same top-level window but tab/pane/child replacement: discard all old target work.
+            cancelPendingReveal();
+            clearDocument();
+            session_.relayout();
+            overlay_->hide();
+            refreshPixels(true);
+        }
+        targetObserved_ = true;
+    }
+    void cyclePane() {
+        if (!session_.active() || !paneAvailable_ || paneDiscovery_.chain.size() <= 1) {
+            if (session_.active())
+                setStatus(L"No additional containing pane to select.\nEnter next   |   Shift+Enter previous   |   Esc close");
+            return;
+        }
+        if (navigating_ && session_.navigationCurrent(navigationRequest_)) return;
+        paneChoice_ = (paneChoice_ + 1) % paneDiscovery_.chain.size();
+        notice_.clear();
+        const auto check = targetTracker_.observe(currentPaneIdentity());
+        (void)check;
+        cancelPendingReveal();
+        session_.relayout();
+        const auto role = paneChoice_ < paneDiscovery_.roles.size()
+            ? paneDiscovery_.roles[paneChoice_] : std::wstring(L"pane");
+        setStatus(L"Target pane: " + role + L" (F6 cycles outward).\nF5 refresh   |   Esc close");
+        refreshPixels(true);
+        render();
     }
     void startCapture(HMONITOR monitor, bool automatic, bool reposition) {
         const auto revision = session_.refresh();
@@ -387,11 +601,14 @@ class Application {
         scrollMaxArmed_ = false;
         KillTimer(window_, ScrollDebounceTimer); KillTimer(window_, ScrollMaxTimer);
         loading_ = true; capturing_ = true; ready_ = false;
+        notice_.clear();
         sessionStart_ = vf::Clock::now();
         overlay_->release(); index_.reset(); matches_.clear(); selection_ = 0;
+        mergedOccurrences_.clear(); mergedVisualWords_.clear();
+        ShowWindow(stop_, SW_HIDE);
         ocrWords_.clear(); exact_ = {}; ocrArrived_ = ocrFinal_ = textFinal_ = failed_ = false; firstMs_ = 0;
         SetWindowTextW(count_, automatic ? L"Updating" : L"Scanning");
-        if (!automatic) setStatus(L"Reading this monitor locally...\nEnter next   |   Shift+Enter previous   |   F5 refresh   |   Esc close");
+        if (!automatic) setStatus(L"Reading this monitor locally...\nEnter next   |   Shift+Enter previous   |   F5 refresh   |   F6 pane   |   Esc close");
         if (reposition || monitor != monitor_) positionSearch(monitor);  // keep a dragged bar in place
         monitor_ = monitor;
         startScrollWatch();
@@ -424,6 +641,7 @@ class Application {
         monitor_ = nullptr;
         clearDocument();
         startFocusWatch();
+        openPaneDiscovery();
         startCapture(vf::cursorMonitor(), false, true);
     }
     void refreshPixels(bool automatic = false) {
@@ -454,6 +672,8 @@ class Application {
             return;
         }
         if (isTargetWindow(root)) {
+            recheckTargetPanes();
+            if (!session_.active()) return;
             const auto change = session_.focus(vf::FocusOwner::Target);
             if (change.resumed) refreshPixels(true);
         } else {
@@ -474,6 +694,12 @@ class Application {
         session_.close();
         token_ = session_.revision().session;
         active_ = false; loading_ = false; capturing_ = false; ready_ = false;
+        paneDiscovery_ = {};
+        paneChoice_ = 0;
+        paneAvailable_ = false;
+        targetTracker_ = {};
+        targetObserved_ = false;
+        discoveryPoint_ = {};
         clearDocument();
         { std::lock_guard lock(mutex_); pending_.reset(); pendingText_.reset(); frame_ = {}; textStatus_ = {}; }
         ShowWindow(window_, SW_HIDE);
@@ -497,6 +723,7 @@ class Application {
         const auto beforeQuery = session_.revision().query;
         session_.editQuery(text);  // even before the first result, so stale query results stay stale
         if (session_.revision().query != beforeQuery) {
+            notice_.clear();
             cancelPendingReveal();
             if (documentIndex_) recomputeDocumentHits(std::nullopt);
         }
@@ -504,8 +731,9 @@ class Application {
         const auto start = vf::Clock::now();
         matches_ = index_->find(text); selection_ = 0;
         searchMs_ = vf::milliseconds(start);
+        recomputeMerged();
         render();
-        static const wchar_t keys[] = L"Enter next   |   Shift+Enter previous   |   F5 refresh   |   Esc close";
+        static const wchar_t keys[] = L"Enter next   |   Shift+Enter previous   |   F5 refresh   |   F6 pane   |   Esc close";
         std::wstring state;
         if (text.empty()) state = L"Type to find text on this monitor.";
         else if (matches_.empty()) state = L"No matches. Try a shorter phrase or refresh the screen.";
@@ -515,14 +743,16 @@ class Application {
                 snapshot.confirmedHits = documentHits_.size();
                 if (navigator_.hasSelection()) snapshot.selectedOrdinal = navigator_.selectedIndex() + 1;
                 snapshot.direction = vf::SearchDirection::Down;
-                snapshot.stop = vf::StopReason::Complete;
+                snapshot.stop = documentPartial_ ? vf::StopReason::Searching
+                                                 : vf::StopReason::Complete;
                 state = vf::formatProgress(snapshot);
             } else {
                 state = std::to_wstring(documentHits_.size()) +
                         (documentHits_.size() == 1 ? L" match in the document" : L" matches in the document");
             }
         }
-        if (loading_) state = state.empty() ? L"Reading more text..." : state + L" Still reading...";
+        if (!notice_.empty()) state = notice_;
+        else if (loading_) state = state.empty() ? L"Reading more text..." : state + L" Still reading...";
         setStatus(state.empty() ? std::wstring(keys) : state + L"\n" + keys);
     }
     // Results from the OCR and text lanes arrive separately; each arrival rebuilds the index from both.
@@ -532,6 +762,7 @@ class Application {
         const auto start = vf::Clock::now();
         auto words = ocrWords_;
         vf::mergeExactText(words, exact_);
+        mergedVisualWords_ = words;
         index_ = std::make_unique<vf::SearchIndex>(words);
         indexMs_ = vf::milliseconds(start);
         ready_ = true; loading_ = !(ocrFinal_ && textFinal_);
@@ -539,12 +770,31 @@ class Application {
         updateSearch();
         if (loading_) return;
         totalMs_ = vf::milliseconds(sessionStart_);
-        if (!index_->wordCount()) setStatus(L"No readable text found on this monitor.\nF5 refresh   |   Esc close");
+        if (!index_->wordCount()) setStatus(L"No readable text found on this monitor.\nF5 refresh   |   F6 pane   |   Esc close");
         if (!options_.smokeOutput.empty()) SetTimer(window_,8,80,nullptr);
     }
     void render() {
         if (session_.phase() != vf::SessionPhase::Running) { overlay_->hide(); return; }
-        overlayMs_ = overlay_->render(matches_, selection_);
+        const auto outline = currentPaneOutline();
+        if (!documentHits_.empty()) {
+            std::vector<vf::Match> display;
+            std::optional<std::size_t> selectedDisplay;
+            const auto selectedHit = navigator_.selected();
+            for (const auto& occurrence : mergedOccurrences_) {
+                if (occurrence.regions.empty()) continue;
+                if (!(occurrence.bounds.width > 0 && occurrence.bounds.height > 0)) continue;
+                if (selectedHit && occurrence.hit && *occurrence.hit == *selectedHit &&
+                    !selectedDisplay)
+                    selectedDisplay = display.size();
+                vf::Match match;
+                match.bounds = occurrence.bounds;
+                match.regions = occurrence.regions;
+                display.push_back(std::move(match));
+            }
+            overlayMs_ = overlay_->render(display, selectedDisplay.value_or(display.size()), outline);
+        } else {
+            overlayMs_ = overlay_->render(matches_, selection_, outline);
+        }
         std::wstring count;
         if (!documentHits_.empty()) {
             const auto position = navigator_.hasSelection() ? navigator_.selectedIndex() + 1 : 0;
@@ -769,7 +1019,9 @@ class Application {
                             if (result.supported) {
                                 provider = 1;
                                 read->supported = true;
+                                read->partial = result.partial;
                                 read->blocks = std::move(result.blocks);
+                                read->regions = std::move(result.regions);
                             }
                         }
                         if (provider == 0 && controls) {
@@ -777,7 +1029,9 @@ class Application {
                             if (result.supported) {
                                 provider = 2;
                                 read->supported = true;
+                                read->partial = result.partial;
                                 read->blocks = std::move(result.blocks);
+                                read->regions = std::move(result.regions);
                             }
                         }
                     } catch (...) { /* visible search still works */ }
@@ -925,11 +1179,25 @@ class Application {
                 !session_.navigationCurrent(reply->request) || !navigating_ ||
                 reply->request != pendingMove_.request) return 0;
             navigating_ = false;
+            ShowWindow(stop_, SW_HIDE);
             if (!reply->result.confirmed) {
-                setStatus(L"Could not reveal that occurrence; the current selection stays.\nEnter next   |   Shift+Enter previous   |   Esc close");
+                notice_ = reply->result.error.empty()
+                    ? std::wstring(L"Could not reveal that occurrence; the current selection stays.")
+                    : L"Could not reveal: " + reply->result.error +
+                      L" The current selection stays.";
+                setStatus(notice_ + L"\nEnter next   |   Shift+Enter previous   |   Esc close");
                 return 0;
             }
+            notice_.clear();
             if (!navigator_.commit(pendingMove_.index)) return 0;
+            if (pendingMove_.index < documentHits_.size()) {
+                documentRegions_.clear();
+                if (!reply->result.regions.empty()) {
+                    const auto hit = documentHits_[pendingMove_.index];
+                    documentRegions_[hit.block] = reply->result.regions;
+                }
+                recomputeMerged();
+            }
             refreshPixels(true);
             return 0;
         }
@@ -949,6 +1217,7 @@ class Application {
                 case NextId: navigate(1); break;
                 case RefreshId: refreshPixels(); break;
                 case CloseId: closeSession(); break;
+                case StopId: stopMovement(); break;
                 }
             }
             return 0;
@@ -960,6 +1229,7 @@ class Application {
             const auto rect = reinterpret_cast<RECT*>(l);
             SetWindowPos(window_,nullptr,rect->left,rect->top,rect->right-rect->left,
                          rect->bottom-rect->top,SWP_NOZORDER|SWP_NOACTIVATE);
+            session_.relayout();
             layout(HIWORD(w)); return 0;
         }
         case WM_CLOSE: closeSession(); return 0;
@@ -1009,7 +1279,8 @@ class Application {
             if (result == HTCLIENT) {
                 POINT point{GET_X_LPARAM(l),GET_Y_LPARAM(l)}; ScreenToClient(window_,&point);
                 const HWND child = ChildWindowFromPointEx(window_, point, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED);
-                if (child != edit_ && child != previous_ && child != next_ && child != refresh_ && child != close_)
+                if (child != edit_ && child != previous_ && child != next_ && child != refresh_ &&
+                    child != close_ && child != stop_)
                     return HTCAPTION;
             }
             return result;
@@ -1045,6 +1316,8 @@ public:
         next_ = control(L"BUTTON",L"\u2193",BS_OWNERDRAW|WS_TABSTOP,NextId);
         refresh_ = control(L"BUTTON",L"\u21BB",BS_OWNERDRAW|WS_TABSTOP,RefreshId);
         close_ = control(L"BUTTON",L"\u00D7",BS_OWNERDRAW|WS_TABSTOP,CloseId);
+        stop_ = control(L"BUTTON",L"Stop",BS_OWNERDRAW|WS_TABSTOP,StopId);
+        ShowWindow(stop_, SW_HIDE);
         layout(96);
         overlay_ = std::make_unique<vf::Overlay>();
         if (!RegisterHotKey(window_,1,options_.modifiers|MOD_NOREPEAT,options_.key))

@@ -54,16 +54,15 @@ struct Occurrence {
     std::optional<Hit> hit;
 };
 
-// Exact provider spelling for a normalized span in a block, mapped through originalOffsets.
-// Returns nullopt when the block's offset map or span is inconsistent.
+// Exact provider spelling for a normalized span in a block, mapped through the per-output
+// source intervals. Returns nullopt when the span is inconsistent; expanded/combined source
+// characters still map to their complete original interval.
 inline std::optional<std::wstring> blockSpanText(const Block& block, std::uint32_t begin,
                                                  std::uint32_t end) {
-    if (block.originalOffsets.size() != block.normalized.size() + 1) return std::nullopt;
-    if (begin > end || end > block.normalized.size()) return std::nullopt;
-    const auto first = block.originalOffsets[begin];
-    const auto last = block.originalOffsets[end];
-    if (first > last || last > block.original.size()) return std::nullopt;
-    return block.original.substr(first, last - first);
+    if (begin >= end || end > block.normalized.size()) return std::nullopt;
+    const auto span = sourceSpanFor(block, begin, end);
+    if (!span || span->begin > span->end || span->end > block.original.size()) return std::nullopt;
+    return block.original.substr(span->begin, span->end - span->begin);
 }
 
 // Adapts one document hit and its current drawing rectangles into a structured occurrence. The

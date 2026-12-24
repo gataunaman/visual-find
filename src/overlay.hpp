@@ -1,6 +1,7 @@
 #pragma once
 #include "platform.hpp"
 #include <cstring>
+#include <optional>
 
 namespace vf {
 class Overlay {
@@ -13,6 +14,25 @@ class Overlay {
         if (message == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
         if (message == WM_ERASEBKGND) return 1;
         return DefWindowProcW(window, message, w, l);
+    }
+    void outlineRectangle(Box bounds) {
+        const int left = std::clamp(int(std::floor(bounds.x)) - surfaceLeft_, 0, surface_->width);
+        const int top = std::clamp(int(std::floor(bounds.y)) - surfaceTop_, 0, surface_->height);
+        const int right = std::clamp(int(std::ceil(bounds.x + bounds.width)) - surfaceLeft_, 0, surface_->width);
+        const int bottom = std::clamp(int(std::ceil(bounds.y + bounds.height)) - surfaceTop_, 0, surface_->height);
+        const int border = 2;
+        for (int y = top; y < bottom; ++y) {
+            auto row = reinterpret_cast<uint32_t*>(surface_->pixels) + size_t(y) * surface_->width;
+            const bool yEdge = y < top + border || y >= bottom - border;
+            for (int x = left; x < right; ++x) {
+                const bool edge = yEdge || x < left + border || x >= right - border;
+                if (!edge) continue;
+                const unsigned alpha = 220;
+                const unsigned red = 0, green = 180, blue = 255;
+                row[x] = (alpha << 24) | ((red * alpha / 255) << 16) |
+                         ((green * alpha / 255) << 8) | (blue * alpha / 255);
+            }
+        }
     }
     void rectangle(Box bounds, bool selected) {
         const int padding = selected ? 3 : 2;
@@ -56,11 +76,21 @@ public:
     }
     void hide() { ShowWindow(window_, SW_HIDE); }
     void release() { hide(); surface_.reset(); }
-    double render(const std::vector<Match>& matches, size_t selected) {
+    double render(const std::vector<Match>& matches, size_t selected,
+                  std::optional<Box> outline = std::nullopt) {
         const auto start = Clock::now();
-        if (matches.empty()) { hide(); return milliseconds(start); }
-        Box extent = matches.front().bounds;
-        for (size_t i = 1; i < matches.size(); ++i) extent = unite(extent, matches[i].bounds);
+        if (matches.empty() && !outline) { hide(); return milliseconds(start); }
+        Box extent{};
+        bool hasExtent = false;
+        for (const auto& match : matches) {
+            if (!hasExtent) { extent = match.bounds; hasExtent = true; }
+            else extent = unite(extent, match.bounds);
+        }
+        if (outline) {
+            if (!hasExtent) { extent = *outline; hasExtent = true; }
+            else extent = unite(extent, *outline);
+        }
+        if (!hasExtent) { hide(); return milliseconds(start); }
         const int left = std::max(coordinates_.left, int(std::floor(extent.x)) - 4);
         const int top = std::max(coordinates_.top, int(std::floor(extent.y)) - 4);
         const int right = std::min(coordinates_.left + coordinates_.screenWidth,
@@ -76,6 +106,7 @@ public:
             if (i != selected) for (const auto& box : matches[i].regions) rectangle(box, false);
         if (selected < matches.size())
             for (const auto& box : matches[selected].regions) rectangle(box, true);
+        if (outline) outlineRectangle(*outline);
         POINT destination{surfaceLeft_, surfaceTop_}, source{0,0};
         SIZE size{surface_->width, surface_->height};
         BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};

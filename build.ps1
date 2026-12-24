@@ -55,6 +55,10 @@ try {
         & $compiler.Source @common tests\scan_tests.cpp -o build\scan-tests.exe -lnormaliz -luser32
         if ($LASTEXITCODE -ne 0) { throw 'Scan test compilation failed.' }
     }
+    if (Test-Path -LiteralPath 'tests\p0_tests.cpp') {
+        & $compiler.Source @common tests\p0_tests.cpp -o build\p0-tests.exe -lnormaliz -luser32
+        if ($LASTEXITCODE -ne 0) { throw 'P0 test compilation failed.' }
+    }
     if (Test-Path -LiteralPath 'tests\benchmark.cpp') {
         & $compiler.Source @common tests\benchmark.cpp build\resources.o -o build\VisualFind.Bench.exe -s @libraries
         if ($LASTEXITCODE -ne 0) { throw 'Benchmark compilation failed.' }
@@ -103,6 +107,10 @@ try {
         if (Test-Path -LiteralPath '.\build\scan-tests.exe') {
             & '.\build\scan-tests.exe'
             if ($LASTEXITCODE -ne 0) { throw 'Scan tests failed.' }
+        }
+        if (Test-Path -LiteralPath '.\build\p0-tests.exe') {
+            & '.\build\p0-tests.exe'
+            if ($LASTEXITCODE -ne 0) { throw 'P0 tests failed.' }
         }
     }
     if ($Package) {

@@ -3,6 +3,7 @@
 // identical "Automatic" labels); the test drives NativeControlReader directly and independently
 // verifies visible bounds, identity preservation, stale/removed failures and left-nav stability.
 #include "../src/control_reader.hpp"
+#include "../src/pane_discovery.hpp"
 #include <commctrl.h>
 #include <condition_variable>
 #include <iostream>
@@ -162,6 +163,36 @@ int main() {
         require(probe.row(0).visible, "Row 8 should start visible");
         require(!probe.row(1).visible && !probe.row(2).visible, "Rows 48 and 86 should start off-screen");
         const int navTop = fixture.navTop();
+
+        // Live pane/ancestor discovery under the pointer: the row label resolves to its
+        // containing independently scrolling ListView, not to the single text/item beneath it.
+        {
+            const auto row = probe.row(0);
+            const POINT point{(row.rect.left + row.rect.right) / 2,
+                              (row.rect.top + row.rect.bottom) / 2};
+            const vf::Box visible{double(fixture.work.left), double(fixture.work.top),
+                                  double(fixture.work.right - fixture.work.left),
+                                  double(fixture.work.bottom - fixture.work.top)};
+            DWORD process{};
+            GetWindowThreadProcessId(fixture.window, &process);
+            const vf::TargetId target{process,
+                static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(fixture.window))};
+            const auto discovered = vf::discoverPanesAt(fixture.window, point, visible, target);
+            check(discovered.supported && !discovered.chain.empty() && discovered.selected,
+                  "live pane discovery finds a useful containing pane under the pointer");
+            if (!discovered.chain.empty()) {
+                const auto chosenIndex = discovered.chain.front();
+                const auto& chosen = discovered.panes[chosenIndex];
+                check(chosen.useful() && vf::containsPoint(chosen.desktop, {double(point.x), double(point.y)}),
+                      "selected pane is useful and contains the pointer in desktop coordinates");
+                check(discovered.identity.valid() &&
+                      discovered.identity.panes == chosen.path &&
+                      !discovered.identity.panes.levels.empty(),
+                      "target identity carries process, window and the selected pane path");
+                check(chosenIndex < discovered.roles.size() && discovered.roles[chosenIndex] == L"List",
+                      "a label/row resolves to its containing List content pane");
+            }
+        }
 
         vf::NativeControlReader reader;
         const auto started = vf::Clock::now();

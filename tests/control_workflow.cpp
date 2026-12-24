@@ -335,6 +335,13 @@ int main() {
         wait(700);
         require(hasChildText(search, L"1 / 3"), "Failed jump changed the selected occurrence count");
         require(!hasChildText(search, L"2 / 3"), "Failed jump moved the selection");
+        if (!hasChildTextContaining(search, L"Could not reveal")) {
+            std::wcout << L"diag failed jump expected a reveal failure notice; texts:\n";
+            EnumChildWindows(search, [](HWND child, LPARAM) -> BOOL {
+                std::wcout << L"  [" << childText(child) << L"]\n";
+                return TRUE;
+            }, 0);
+        }
         require(hasChildTextContaining(search, L"Could not reveal"),
                 "Failed jump did not report the failure");
         require(GetForegroundWindow() == search && editHasFocus(search),

@@ -87,6 +87,15 @@ public:
         return snapshot();
     }
 
+    // Incompatible resize, zoom/reflow or pane layout replacement: invalidates visual anchors and
+    // pending movement while keeping the target, frame and query text.
+    bool relayout() {
+        if (phase_ == SessionPhase::Closed) return false;
+        ++layout_;
+        cancelNavigation();
+        return true;
+    }
+
     // The query text changed. Same text is a no-op, so a rebuild does not invalidate itself.
     SessionRevision editQuery(std::wstring text) {
         if (phase_ == SessionPhase::Closed) return {};

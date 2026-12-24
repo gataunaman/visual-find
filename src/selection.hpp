@@ -24,6 +24,34 @@ inline std::uint32_t sourceOffsetFor(const Block& block, std::uint32_t normalize
     return normalizedOffset;
 }
 
+// Source interval covered by a normalized hit span. Prefers the per-character source intervals
+// so expansion/combining characters map to their full original source interval.
+inline std::pair<std::uint32_t, std::uint32_t> selectionSourceSpan(const Block& block,
+                                                                   const Hit& hit) {
+    if (const auto span = sourceSpanFor(block, hit.begin, hit.end))
+        return {span->begin, span->end};
+    return {sourceOffsetFor(block, hit.begin), sourceOffsetFor(block, hit.end)};
+}
+
+// Short excerpt around a hit for ambiguity reports ("...left[matched]right..."), trimmed at
+// normalized character boundaries. This never draws geometry; it only disambiguates candidates.
+inline std::wstring selectionExcerpt(const Block& block, const Hit& hit,
+                                     std::size_t context = 16) {
+    const std::size_t begin = std::min<std::size_t>(hit.begin, block.normalized.size());
+    const std::size_t end = std::min<std::size_t>(hit.end, block.normalized.size());
+    const std::size_t start = begin > context ? begin - context : 0;
+    const std::size_t finish = std::min(block.normalized.size(), end + context);
+    std::wstring excerpt;
+    if (start > 0) excerpt += L"\u2026";
+    excerpt += block.normalized.substr(start, begin - start);
+    excerpt += L"[";
+    excerpt += block.normalized.substr(begin, end - begin);
+    excerpt += L"]";
+    excerpt += block.normalized.substr(end, finish - end);
+    if (finish < block.normalized.size()) excerpt += L"\u2026";
+    return excerpt;
+}
+
 // Builds the stable key for one hit. `context` is the number of normalized characters kept on
 // each side; defaults to 8, matching a short line fragment.
 inline SelectionKey makeSelectionKey(const Block& block, const Hit& hit, std::size_t context = 8) {
@@ -31,8 +59,9 @@ inline SelectionKey makeSelectionKey(const Block& block, const Hit& hit, std::si
     key.block = hit.block;
     key.begin = hit.begin;
     key.end = hit.end;
-    key.sourceBegin = sourceOffsetFor(block, hit.begin);
-    key.sourceEnd = sourceOffsetFor(block, hit.end);
+    const auto source = selectionSourceSpan(block, hit);
+    key.sourceBegin = source.first;
+    key.sourceEnd = source.second;
     const std::size_t n = block.normalized.size();
     const std::size_t begin = std::min<std::size_t>(hit.begin, n);
     const std::size_t end = std::min<std::size_t>(hit.end, n);
@@ -60,6 +89,7 @@ struct Reconciliation {
     bool highlightCleared{};
     bool removed{};
     std::vector<std::size_t> candidates;  // zero-based indices for an Ambiguous tie
+    std::vector<std::wstring> excerpts;   // short context excerpts for each ambiguous candidate
     std::wstring message;
 };
 
@@ -139,6 +169,14 @@ public:
             result.message = L"ambiguous selection: " +
                              std::to_wstring(result.candidates.size()) +
                              L" equally plausible occurrences; selection unchanged";
+            for (std::size_t index : result.candidates) {
+                if (index >= hits.size()) continue;
+                if (const Block* candidate = blockFor(hits[index].block)) {
+                    const auto excerpt = selectionExcerpt(*candidate, hits[index]);
+                    result.excerpts.push_back(excerpt);
+                    result.message += L" | " + excerpt;
+                }
+            }
             return result;
         };
         auto acceptAt = [&](std::size_t index, SelectionStatus status) {
@@ -168,10 +206,10 @@ public:
             std::vector<std::size_t> mapped;
             for (std::size_t i = 0; i < hits.size(); ++i) {
                 const Hit& hit = hits[i];
-                if (hit.block != target.block || hit.begin > hit.end ||
+                if (hit.block != target.block || hit.begin >= hit.end ||
                     hit.end > block->normalized.size()) continue;
-                if (sourceOffsetFor(*block, hit.begin) == target.sourceBegin &&
-                    sourceOffsetFor(*block, hit.end) == target.sourceEnd &&
+                const auto source = selectionSourceSpan(*block, hit);
+                if (source.first == target.sourceBegin && source.second == target.sourceEnd &&
                     contextMatches(block, hit))
                     mapped.push_back(i);
             }
@@ -197,6 +235,10 @@ public:
         result.ordinal = ordinal_;
         result.key = key_;
         result.message = L"selected occurrence removed; highlight cleared";
+        if (const Block* block = blockFor(target.block)) {
+            const Hit former{target.block, 0, target.begin, target.end};
+            result.excerpts.push_back(selectionExcerpt(*block, former));
+        }
         return result;
     }
 };
