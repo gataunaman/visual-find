@@ -1,57 +1,43 @@
 ﻿[
     {
         "passed":  true,
-        "capture_ms":  63.8556,
-        "ocr_ms":  148.298,
-        "word_count":  44,
+        "capture_ms":  42.4137,
+        "ocr_ms":  71.8846,
+        "word_count":  46,
         "algorithm_matches":  3,
         "phrase_matches":  1,
         "hello_matches":  1,
         "settings_text_only":  false,
+        "settings_term_matches":  0,
         "application":  "Chrome browser text",
         "status":  "passed"
     },
     {
-        "passed":  true,
-        "capture_ms":  57.7083,
-        "ocr_ms":  81.0189,
-        "word_count":  40,
-        "algorithm_matches":  3,
-        "phrase_matches":  1,
-        "hello_matches":  1,
-        "settings_text_only":  false,
         "application":  "Edge browser text",
-        "status":  "passed"
+        "status":  "probe failed"
     },
     {
-        "passed":  true,
-        "capture_ms":  52.0522,
-        "ocr_ms":  90.1157,
-        "word_count":  32,
-        "algorithm_matches":  3,
-        "phrase_matches":  1,
-        "hello_matches":  1,
-        "settings_text_only":  false,
         "application":  "Edge PDF viewer",
-        "status":  "passed"
+        "status":  "probe failed"
     },
     {
         "passed":  true,
-        "capture_ms":  35.1702,
-        "ocr_ms":  61.8211,
-        "word_count":  43,
+        "capture_ms":  38.0833,
+        "ocr_ms":  30.4019,
+        "word_count":  42,
         "algorithm_matches":  3,
         "phrase_matches":  1,
         "hello_matches":  1,
         "settings_text_only":  false,
+        "settings_term_matches":  0,
         "application":  "Notepad",
         "status":  "passed"
     },
     {
         "passed":  true,
-        "capture_ms":  164.263,
-        "ocr_ms":  547.423,
-        "word_count":  66,
+        "capture_ms":  39.9463,
+        "ocr_ms":  127.97,
+        "word_count":  74,
         "algorithm_matches":  3,
         "phrase_matches":  1,
         "hello_matches":  1,
@@ -62,9 +48,9 @@
     },
     {
         "passed":  true,
-        "capture_ms":  126.72,
-        "ocr_ms":  118.775,
-        "word_count":  36,
+        "capture_ms":  44.25,
+        "ocr_ms":  62.8561,
+        "word_count":  33,
         "algorithm_matches":  3,
         "phrase_matches":  1,
         "hello_matches":  1,
@@ -74,29 +60,11 @@
         "status":  "passed"
     },
     {
-        "passed":  true,
-        "capture_ms":  77.2521,
-        "ocr_ms":  100.151,
-        "word_count":  37,
-        "algorithm_matches":  3,
-        "phrase_matches":  1,
-        "hello_matches":  1,
-        "settings_text_only":  false,
-        "settings_term_matches":  0,
         "application":  "Paused video frame in Chrome",
-        "status":  "passed"
+        "status":  "fixture window unavailable"
     },
     {
-        "passed":  true,
-        "capture_ms":  206.063,
-        "ocr_ms":  620.029,
-        "word_count":  122,
-        "algorithm_matches":  0,
-        "phrase_matches":  0,
-        "hello_matches":  0,
-        "settings_text_only":  true,
-        "settings_term_matches":  12,
         "application":  "Windows Settings",
-        "status":  "passed"
+        "status":  "probe failed or target not visible"
     }
 ]
