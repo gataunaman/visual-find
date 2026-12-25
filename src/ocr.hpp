@@ -85,6 +85,38 @@ public:
             engines_.push_back(extra);
         }
     }
+    // Recognizes one rectangular region of an existing capture (capture image coordinates) and
+    // returns desktop boxes, without taking another screenshot. Used by the incremental raster
+    // scanner for padded dirty crops (PLANS.md feature 12).
+    OcrOutput recognizeRegion(Capture& source, int x, int y, int width, int height) {
+        if (!source.bitmap) throw std::runtime_error("Missing capture for region recognition");
+        const Bitmap& bitmap = *source.bitmap;
+        const int left = std::clamp(x, 0, bitmap.width);
+        const int top = std::clamp(y, 0, bitmap.height);
+        const int right = std::clamp(x + width, left, bitmap.width);
+        const int bottom = std::clamp(y + height, top, bitmap.height);
+        const int w = right - left, h = bottom - top;
+        if (w <= 0 || h <= 0) return OcrOutput{ {}, {}, 0.0 };
+        const Coordinates& full = source.coordinates;
+        const double sx = full.imageWidth > 0 ? double(full.screenWidth) / full.imageWidth : 1.0;
+        const double sy = full.imageHeight > 0 ? double(full.screenHeight) / full.imageHeight : 1.0;
+        Capture crop;
+        crop.captureMs = source.captureMs;
+        crop.coordinates.left = full.left + int(std::lround(left * sx));
+        crop.coordinates.top = full.top + int(std::lround(top * sy));
+        crop.coordinates.screenWidth = int(std::lround(w * sx));
+        crop.coordinates.screenHeight = int(std::lround(h * sy));
+        crop.coordinates.imageWidth = w;
+        crop.coordinates.imageHeight = h;
+        crop.bitmap = std::make_shared<Bitmap>(w, h);
+        const size_t rowBytes = size_t(w) * 4;
+        for (int row = 0; row < h; ++row) {
+            memcpy(crop.bitmap->pixels + size_t(row) * rowBytes,
+                   bitmap.pixels + (size_t(top + row) * bitmap.width + size_t(left)) * 4,
+                   rowBytes);
+        }
+        return recognize(crop);
+    }
     OcrOutput recognize(Capture& capture) {
         const auto start = Clock::now();
         initialize();

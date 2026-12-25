@@ -59,6 +59,14 @@ try {
         & $compiler.Source @common tests\p0_tests.cpp -o build\p0-tests.exe -lnormaliz -luser32
         if ($LASTEXITCODE -ne 0) { throw 'P0 test compilation failed.' }
     }
+    if (Test-Path -LiteralPath 'tests\raster_replay_tests.cpp') {
+        & $compiler.Source @common tests\raster_replay_tests.cpp -o build\raster-replay-tests.exe -lnormaliz -luser32
+        if ($LASTEXITCODE -ne 0) { throw 'Raster replay test compilation failed.' }
+    }
+    if (Test-Path -LiteralPath 'tests\raster_workflow.cpp') {
+        & $compiler.Source @common tests\raster_workflow.cpp -o build\raster-workflow.exe -s @libraries
+        if ($LASTEXITCODE -ne 0) { throw 'Raster workflow probe compilation failed.' }
+    }
     if (Test-Path -LiteralPath 'tests\benchmark.cpp') {
         & $compiler.Source @common tests\benchmark.cpp build\resources.o -o build\VisualFind.Bench.exe -s @libraries
         if ($LASTEXITCODE -ne 0) { throw 'Benchmark compilation failed.' }
@@ -111,6 +119,10 @@ try {
         if (Test-Path -LiteralPath '.\build\p0-tests.exe') {
             & '.\build\p0-tests.exe'
             if ($LASTEXITCODE -ne 0) { throw 'P0 tests failed.' }
+        }
+        if (Test-Path -LiteralPath '.\build\raster-replay-tests.exe') {
+            & '.\build\raster-replay-tests.exe'
+            if ($LASTEXITCODE -ne 0) { throw 'Raster replay tests failed.' }
         }
     }
     if ($Package) {

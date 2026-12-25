@@ -12,6 +12,8 @@
 #include "merge.hpp"
 #include "targeting.hpp"
 #include "pane_discovery.hpp"
+#include "raster.hpp"
+#include "scroll_control.hpp"
 #include <commctrl.h>
 #include <shellapi.h>
 #include <dwmapi.h>
@@ -28,7 +30,7 @@
 namespace {
 constexpr UINT CapturedMessage = WM_APP + 1, FinishedMessage = WM_APP + 2;
 constexpr UINT TrayMessage = WM_APP + 3, ScrollMessage = WM_APP + 4, FocusMessage = WM_APP + 5;
-constexpr UINT DocumentMessage = WM_APP + 6, RevealMessage = WM_APP + 7;
+constexpr UINT DocumentMessage = WM_APP + 6, RevealMessage = WM_APP + 7, RasterMessage = WM_APP + 8;
 constexpr UINT_PTR ScrollDebounceTimer = 10, ScrollMaxTimer = 11;
 constexpr int SearchId = 100, PreviousId = 101, NextId = 102, RefreshId = 103, CloseId = 104,
               StopId = 105;
@@ -85,6 +87,30 @@ struct DocumentRead {
     std::vector<std::vector<vf::Box>> regions;  // parallel to blocks when known
 };
 struct RevealReply { vf::SessionRevision revision; uint64_t request{}; vf::RevealResult result; };
+struct RasterCommand {
+    enum class Kind { Next, Previous, FindAll, Return, Resume };
+    vf::SessionRevision revision;
+    uint64_t request{};
+    Kind kind{Kind::Next};
+    HWND target{};
+    HMONITOR monitor{};
+    vf::Box paneDesktop{};
+    vf::Id paneId{1};
+    bool parentCheck{};
+    std::uint64_t epoch{};
+    std::wstring query;
+};
+struct RasterUpdate {
+    vf::SessionRevision revision;
+    uint64_t request{};
+    std::wstring status;
+    std::vector<vf::Match> matches;
+    std::size_t selected{};
+    bool finished{};
+    bool found{};
+    bool complete{};
+    bool failed{};
+};
 struct PendingMove { uint64_t request{}; std::size_t index{}; bool wrapped{}; int direction{}; };
 // One lane's result for a session. The OCR lane may send a partial result (`final` false) before its
 // last; the text lane (accessibility and desktop labels) sends exactly one.
@@ -101,6 +127,71 @@ std::wstring wide(const std::string& text) {
     std::wstring result(size, L'\0');
     MultiByteToWideChar(CP_UTF8, 0, text.data(), int(text.size()), result.data(), size);
     return result;
+}
+std::vector<unsigned char> copyPixels(const vf::Bitmap& bitmap) {
+    const std::size_t rowBytes = static_cast<std::size_t>(bitmap.width) * 4;
+    std::vector<unsigned char> pixels(rowBytes * static_cast<std::size_t>(bitmap.height));
+    for (int y = 0; y < bitmap.height; ++y)
+        memcpy(pixels.data() + rowBytes * static_cast<std::size_t>(y),
+               bitmap.pixels + static_cast<std::size_t>(y) * bitmap.width * 4, rowBytes);
+    return pixels;
+}
+std::vector<unsigned char> cropPanePixels(const std::vector<unsigned char>& monitor, int monitorWidth,
+                                          int x, int y, int width, int height) {
+    std::vector<unsigned char> result(static_cast<std::size_t>(width) * height * 4);
+    const std::size_t rowBytes = static_cast<std::size_t>(width) * 4;
+    for (int row = 0; row < height; ++row)
+        memcpy(result.data() + rowBytes * static_cast<std::size_t>(row),
+               monitor.data() + (static_cast<std::size_t>(y + row) * monitorWidth +
+                                 static_cast<std::size_t>(x)) * 4, rowBytes);
+    return result;
+}
+double frameDifference(const std::vector<unsigned char>& a, const std::vector<unsigned char>& b) {
+    if (a.size() != b.size() || a.empty()) return 1e9;
+    long long sum = 0;
+    long long count = 0;
+    for (std::size_t i = 0; i < a.size(); i += 16) {
+        sum += std::abs(int(a[i]) - int(b[i]));
+        ++count;
+    }
+    return count ? double(sum) / double(count) : 0.0;
+}
+// Fraction of sampled pixels whose luma changed noticeably; robust to sparse text on a large
+// monitor (an average over the whole screen dilutes narrow text changes).
+double frameChangeFraction(const std::vector<unsigned char>& a, const std::vector<unsigned char>& b) {
+    if (a.size() != b.size() || a.empty()) return 1.0;
+    long long changed = 0;
+    long long count = 0;
+    for (std::size_t i = 0; i < a.size(); i += 16) {
+        if (std::abs(int(a[i]) - int(b[i])) > 18) ++changed;
+        ++count;
+    }
+    return count ? double(changed) / double(count) : 0.0;
+}
+std::vector<vf::StickyLine> groupFrameLines(const std::vector<vf::Word>& words) {
+    std::vector<vf::StickyLine> lines;
+    std::vector<vf::Word> sorted = words;
+    std::sort(sorted.begin(), sorted.end(), [](const vf::Word& a, const vf::Word& b) {
+        const double ay = a.bounds.y + a.bounds.height * 0.5;
+        const double by = b.bounds.y + b.bounds.height * 0.5;
+        if (std::abs(ay - by) > 1.0) return ay < by;
+        return a.bounds.x < b.bounds.x;
+    });
+    for (const auto& word : sorted) {
+        bool placed = false;
+        for (auto& line : lines) {
+            const double cy = line.frameBox.y + line.frameBox.height * 0.5;
+            const double wy = word.bounds.y + word.bounds.height * 0.5;
+            if (std::abs(cy - wy) <= std::max(2.0, word.bounds.height * 0.5)) {
+                line.text += L" " + word.text;
+                line.frameBox = vf::unite(line.frameBox, word.bounds);
+                placed = true;
+                break;
+            }
+        }
+        if (!placed) lines.push_back(vf::StickyLine{0, word.text, word.bounds});
+    }
+    return lines;
 }
 
 class Application {
@@ -143,6 +234,12 @@ class Application {
     PendingMove pendingMove_{};
     std::optional<DocumentReadCommand> pendingDocument_;
     std::optional<RevealCommand> pendingReveal_;
+    std::optional<RasterCommand> pendingRaster_;
+    std::uint64_t rasterRequest_{}, nextRasterRequest_{}, rasterSessionEpoch_{};
+    bool rasterActive_{};
+    std::atomic<std::uint64_t> rasterGeneration_{0};
+    std::thread rasterWorker_;
+    std::condition_variable rasterCondition_;
     UINT dpi_ = 96;
     bool active_{}, loading_{}, capturing_{}, ready_{}, trayAdded_{}, hotkeyRegistered_{}, exiting_{};
     // Cross-thread mirror of the session counter; the UI thread owns the full session state.
@@ -199,13 +296,21 @@ class Application {
                 if (w == VK_ESCAPE) { app->closeSession(); return 0; }
                 if (w == VK_F5) { app->refreshPixels(); return 0; }
                 if (w == VK_F6) { app->cyclePane(); return 0; }
+                if (w == VK_F7) { app->startRaster(RasterCommand::Kind::FindAll); return 0; }
+                if (w == VK_F8) { app->startRaster(RasterCommand::Kind::Return); return 0; }
+                if (w == VK_F9) { app->startRaster(RasterCommand::Kind::Resume); return 0; }
                 if (w == VK_TAB) {
                     const HWND next = GetNextDlgTabItem(app->window_, window, GetKeyState(VK_SHIFT) < 0);
                     if (next) SetFocus(next);
                     return 0;
                 }
                 if (w == VK_RETURN) {
-                    if (window == app->edit_) app->navigate(GetKeyState(VK_SHIFT) < 0 ? -1 : 1);
+                    if (window == app->edit_) {
+                        if (GetKeyState(VK_CONTROL) < 0)
+                            app->startRaster(GetKeyState(VK_SHIFT) < 0 ? RasterCommand::Kind::Previous
+                                                                       : RasterCommand::Kind::Next);
+                        else app->navigate(GetKeyState(VK_SHIFT) < 0 ? -1 : 1);
+                    }
                     else SendMessageW(window, BM_CLICK, 0, 0);
                     return 0;
                 }
@@ -335,6 +440,7 @@ class Application {
         if ((at && GetAncestor(at, GA_ROOT) == window_) ||
             MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) != monitor_) return;
         cancelPendingReveal();  // manual interference stops pending movement
+        ++rasterSessionEpoch_;  // manual scroll invalidates the saved visual offset
         overlay_->hide();  // highlights are stale as soon as content moves
         SetTimer(window_, ScrollDebounceTimer, 200, nullptr);
         if (!scrollMaxArmed_) { scrollMaxArmed_ = true; SetTimer(window_, ScrollMaxTimer, 1000, nullptr); }
@@ -342,6 +448,7 @@ class Application {
     // One capture for the current session revision. Opening resets the query; refreshing keeps it
     // and the target.
     void clearDocument() {
+        cancelRaster();
         documentIndex_.reset();
         documentHits_.clear();
         navigator_.clear();
@@ -361,14 +468,98 @@ class Application {
         navigating_ = false;
         pendingMove_ = {};
         session_.cancelNavigation();
+        cancelRaster();
         ShowWindow(stop_, SW_HIDE);
         std::lock_guard lock(mutex_);
         pendingReveal_.reset();
+    }
+    void cancelRaster() {
+        rasterGeneration_.fetch_add(1);
+        if (!rasterActive_ && rasterRequest_ == 0) {
+            return;
+        }
+        rasterRequest_ = 0;
+        rasterActive_ = false;
+        { std::lock_guard lock(mutex_); pendingRaster_.reset(); }
+        ShowWindow(stop_, SW_HIDE);
+        SetWindowDisplayAffinity(window_, 0 /* WDA_NONE */);
+    }
+    // Starts one live visual scan command on the raster worker. The pane is the F6-selected pane
+    // or the target window rectangle when no accessible pane chain is available.
+    void startRaster(RasterCommand::Kind kind) {
+        if (!session_.active() || exiting_ || session_.phase() != vf::SessionPhase::Running) return;
+        if (!originalWindow_ || !IsWindow(originalWindow_)) return;
+        const auto text = query();
+        if (text.empty()) return;
+        cancelRaster();
+        const HMONITOR monitor = monitor_ ? monitor_ : vf::cursorMonitor();
+        vf::Box pane{};
+        vf::Id paneId = 1;
+        bool parentCheck = false;
+        if (paneAvailable_ && paneChoice_ < paneDiscovery_.chain.size()) {
+            const std::size_t index = paneDiscovery_.chain[paneChoice_];
+            if (index < paneDiscovery_.panes.size()) {
+                pane = paneDiscovery_.panes[index].desktop;
+                paneId = paneDiscovery_.panes[index].element ?
+                    paneDiscovery_.panes[index].element : vf::Id(index + 1);
+                parentCheck = paneDiscovery_.panes.size() > 1;
+            }
+        }
+        if (!(pane.width > 0 && pane.height > 0)) {
+            RECT client{};
+            POINT origin{0, 0};
+            if (!GetClientRect(originalWindow_, &client) ||
+                !ClientToScreen(originalWindow_, &origin)) return;
+            pane = vf::Box{double(origin.x), double(origin.y),
+                           double(client.right - client.left), double(client.bottom - client.top)};
+        }
+        const RECT area = vf::monitorInfo(monitor).rcMonitor;
+        const vf::Box visible{double(area.left), double(area.top),
+                              double(area.right - area.left), double(area.bottom - area.top)};
+        pane = vf::intersectBox(pane, visible);
+        if (!(pane.width > 16 && pane.height > 16)) return;
+        notice_.clear();
+        overlay_->hide();
+        const uint64_t request = ++nextRasterRequest_;
+        rasterRequest_ = request;
+        rasterGeneration_.store(request);
+        rasterActive_ = true;
+        ShowWindow(stop_, SW_SHOW);
+        SetWindowDisplayAffinity(window_, 0x00000011 /* WDA_EXCLUDEFROMCAPTURE */);
+        DwmFlush();
+        setStatus(L"Visual scan: reading the pane and moving one bounded step...\nStop cancels movement   |   Esc close");
+        {
+            std::lock_guard lock(mutex_);
+            pendingRaster_ = RasterCommand{session_.revision(), request, kind, originalWindow_,
+                                           monitor, pane, paneId, parentCheck, rasterSessionEpoch_, text};
+        }
+        rasterCondition_.notify_one();
+    }
+    void onRasterUpdate(RasterUpdate& update) {
+        if (!session_.active() || !rasterActive_ || update.request != rasterRequest_ ||
+            update.revision.session != session_.revision().session ||
+            update.revision.layout != session_.revision().layout) return;
+        const auto outline = currentPaneOutline();
+        if (!update.matches.empty())
+            overlayMs_ = overlay_->render(update.matches, update.selected, outline);
+        if (!update.matches.empty())
+            SetWindowTextW(count_, (std::to_wstring(update.selected + 1) + L" / " +
+                                    std::to_wstring(update.matches.size())).c_str());
+        const std::wstring keys = L"Ctrl+Enter raster next   |   Ctrl+Shift+Enter previous   |   F7 all   |   F8 return   |   F9 resume   |   Stop   |   Esc close";
+        if (!update.status.empty()) setStatus(update.status + L"\n" + keys);
+        if (update.finished) {
+            rasterActive_ = false;
+            rasterRequest_ = 0;
+            ShowWindow(stop_, SW_HIDE);
+            SetWindowDisplayAffinity(window_, 0 /* WDA_NONE */);
+            if (update.failed) notice_ = update.status;
+        }
     }
     void stopMovement() {
         if (!session_.active()) return;
         session_.cancelNavigation();
         cancelPendingReveal();
+        cancelRaster();
         if (session_.phase() == vf::SessionPhase::Running) {
             notice_ = L"Movement stopped; the current selection stays.";
             setStatus(notice_ + L"\nEnter next   |   Shift+Enter previous   |   Esc close");
@@ -603,6 +794,7 @@ class Application {
         loading_ = true; capturing_ = true; ready_ = false;
         notice_.clear();
         sessionStart_ = vf::Clock::now();
+        ++rasterSessionEpoch_;
         overlay_->release(); index_.reset(); matches_.clear(); selection_ = 0;
         mergedOccurrences_.clear(); mergedVisualWords_.clear();
         ShowWindow(stop_, SW_HIDE);
@@ -1051,6 +1243,578 @@ class Application {
         }
         if (SUCCEEDED(initialised)) CoUninitialize();
     }
+    // Live raster scanner worker (PLANS.md P1): captures the selected pane, verifies movement
+    // from pixels, recognizes only padded changed crops, maintains the spatial index and posts
+    // progressive updates back to the UI thread.
+    void rasterWork() {
+        try {
+            winrt::init_apartment(winrt::apartment_type::multi_threaded);
+            {
+            vf::Ocr ocr(options_.language);
+            struct Live {
+                bool valid{};
+                vf::TargetId target{};
+                HMONITOR monitor{};
+                vf::Id paneId{1};
+                std::uint64_t epoch{};
+                vf::Box paneDesktop{};
+                int paneX{}, paneY{}, paneW{}, paneH{};
+                int monitorW{}, monitorH{};
+                vf::Coordinates coordinates{};
+                std::vector<unsigned char> previousMonitor, previousPane;
+                vf::RasterSpatialIndex index;
+                vf::StickyLayerTracker sticky;
+                vf::StartAnchor anchor;
+                int lineHeight{20};
+                int offset{};
+                int anchorOffset{};
+                bool hasBounds{};
+                int topBoundary{}, bottomBoundary{};
+                vf::FrameWorkingSet frames{3};
+                vf::Id frame{};
+                std::int64_t cursor{-1};
+                std::wstring cursorQuery;
+                std::uint64_t generation{};
+            } live;
+
+            const auto postUpdate = [&](const RasterCommand& command, std::wstring status,
+                                        std::vector<vf::Match> matches, std::size_t selected,
+                                        bool finished, bool found, bool complete, bool failed) {
+                auto update = std::make_unique<RasterUpdate>();
+                update->revision = command.revision;
+                update->request = command.request;
+                update->status = std::move(status);
+                update->matches = std::move(matches);
+                update->selected = selected;
+                update->finished = finished;
+                update->found = found;
+                update->complete = complete;
+                update->failed = failed;
+                post(RasterMessage, std::move(update));
+            };
+
+            for (;;) {
+                RasterCommand command;
+                {
+                    std::unique_lock lock(mutex_);
+                    rasterCondition_.wait(lock, [&] {
+                        return stopping_ || pendingRaster_.has_value();
+                    });
+                    if (stopping_) break;
+                    command = *pendingRaster_;
+                    pendingRaster_.reset();
+                }
+                const std::uint64_t generation = command.request;
+                const auto cancelled = [&] { return rasterGeneration_.load() != generation; };
+                const HWND targetRoot = GetAncestor(command.target, GA_ROOT);
+                const POINT panePoint{int(command.paneDesktop.x + command.paneDesktop.width * 0.5),
+                                      int(command.paneDesktop.y + command.paneDesktop.height * 0.5)};
+
+                const bool sameSession = live.valid && live.epoch == command.epoch &&
+                    live.target.window ==
+                        static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(command.target)) &&
+                    live.monitor == command.monitor && live.paneId == command.paneId &&
+                    std::abs(live.paneDesktop.x - command.paneDesktop.x) <= 2 &&
+                    std::abs(live.paneDesktop.y - command.paneDesktop.y) <= 2 &&
+                    std::abs(live.paneDesktop.width - command.paneDesktop.width) <= 2 &&
+                    std::abs(live.paneDesktop.height - command.paneDesktop.height) <= 2 &&
+                    live.index.size() > 0;
+
+                if (command.kind == RasterCommand::Kind::Return) {
+                    if (!sameSession) {
+                        postUpdate(command, L"No visual scan has a saved starting position.",
+                                   {}, 0, true, false, false, true);
+                        continue;
+                    }
+                    const int maxOffset = live.hasBounds ? live.bottomBoundary - live.paneH : -1;
+                    const auto plan = vf::resolveReturn(live.anchor, live.index, live.offset,
+                                                        live.paneH, maxOffset);
+                    // Build a one-request controller just to drive the anchor jump measurement.
+                    vf::ScanController controller;
+                    controller.setConfig(vf::ScanConfig{live.paneH});
+                    controller.setMode(vf::ScanMode::FindNext);
+                    controller.setDirection(plan.targetOffset >= live.offset ? vf::SearchDirection::Down
+                                                                              : vf::SearchDirection::Up);
+                    const vf::TargetGate gate{true, true, true, true, live.paneId};
+                    if (!controller.prepare(live.paneId, gate, live.anchorOffset)) {
+                        postUpdate(command, L"Visual target is no longer supported.",
+                                   {}, 0, true, false, false, true);
+                        continue;
+                    }
+                    const auto jump = controller.returnToStart();
+                    const int delta = plan.targetOffset - live.offset;
+                    if (jump && std::abs(delta) > live.lineHeight) {
+                        const vf::SearchDirection direction = delta > 0 ? vf::SearchDirection::Down
+                                                                        : vf::SearchDirection::Up;
+                        const int physicalStep = int(std::lround(
+                            std::abs(delta) * double(live.coordinates.screenHeight) /
+                            std::max(1, live.coordinates.imageHeight)));
+                        if (!vf::scrollPaneDirect(panePoint, direction, physicalStep, live.paneH,
+                                                  live.lineHeight)) {
+                            const bool fallback = vf::scrollPaneWheelFallback(
+                                panePoint, direction, physicalStep, targetRoot,
+                                live.paneDesktop, live.lineHeight);
+                            if (!fallback) {
+                                postUpdate(command, L"Visual target cannot scroll from here.",
+                                           {}, 0, true, false, false, true);
+                                continue;
+                            }
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+                        vf::Capture cap = vf::captureScreen(command.monitor, vf::Ocr::maxDimension());
+                        auto pixels = copyPixels(*cap.bitmap);
+                        const vf::FrameBuffer oldView{live.previousMonitor.data(), live.monitorW,
+                                                      live.monitorH, 0};
+                        const vf::FrameBuffer newView{pixels.data(), live.monitorW, live.monitorH, 0};
+                        vf::PanelGeometry geometry;
+                        geometry.moving = vf::PanelArea{live.paneX, live.paneY, live.paneW, live.paneH};
+                        const auto check = vf::verifyPanelMotion(oldView, newView, geometry, direction);
+                        if (check.accepted && check.dy != 0) {
+                            live.offset += check.dy;
+                            live.previousMonitor = pixels;
+                            live.previousPane = cropPanePixels(pixels, live.monitorW, live.paneX,
+                                                               live.paneY, live.paneW, live.paneH);
+                            live.frames.add(++live.frame,
+                                static_cast<long long>(live.monitorW) * live.monitorH * 4);
+                        }
+                    }
+                    std::vector<vf::Match> matches;
+                    std::size_t selected = 0;
+                    const auto blocks = live.index.blocks(live.paneId);
+                    vf::DocumentIndex document(blocks);
+                    const auto hits = document.find(command.query);
+                    const int residual = plan.targetOffset - live.offset;
+                    for (const auto& hit : hits) {
+                        const auto box = live.index.frameBoxForHit(hit, live.offset, vf::PanelInsets{});
+                        if (!box || box->y + box->height < 0 || box->y > live.paneH) continue;
+                        const vf::Box captureBox{live.paneX + box->x, live.paneY + box->y,
+                                                 box->width, box->height};
+                        vf::Match match;
+                        match.bounds = vf::captureToDesktop(live.coordinates, captureBox);
+                        match.regions = {match.bounds};
+                        matches.push_back(match);
+                    }
+                    std::wstring status = plan.message;
+                    if (std::abs(residual) > live.lineHeight)
+                        status += L" (residual " + std::to_wstring(residual) + L" px)";
+                    postUpdate(command, status, std::move(matches), selected, true, false,
+                               false, plan.manifestLost);
+                    continue;
+                }
+
+                if (!sameSession) {
+                    live = Live{};
+                    live.target = targetIdentity(command.target);
+                    live.monitor = command.monitor;
+                    live.paneId = command.paneId;
+                    live.epoch = command.epoch;
+                    live.paneDesktop = command.paneDesktop;
+                    live.anchorOffset = 0;
+                    vf::Capture cap = vf::captureScreen(command.monitor, vf::Ocr::maxDimension());
+                    live.coordinates = cap.coordinates;
+                    live.monitorW = cap.bitmap->width;
+                    live.monitorH = cap.bitmap->height;
+                    const vf::Box captureBox = vf::desktopToCapture(live.coordinates, command.paneDesktop);
+                    const int left = std::clamp(int(std::floor(captureBox.x)), 0, live.monitorW - 1);
+                    const int top = std::clamp(int(std::floor(captureBox.y)), 0, live.monitorH - 1);
+                    const int right = std::clamp(int(std::ceil(captureBox.x + captureBox.width)),
+                                                 left + 1, live.monitorW);
+                    const int bottom = std::clamp(int(std::ceil(captureBox.y + captureBox.height)),
+                                                  top + 1, live.monitorH);
+                    live.paneX = left; live.paneY = top;
+                    live.paneW = right - left; live.paneH = bottom - top;
+                    live.previousMonitor = copyPixels(*cap.bitmap);
+                    live.previousPane = cropPanePixels(live.previousMonitor, live.monitorW,
+                                                       live.paneX, live.paneY, live.paneW, live.paneH);
+                    std::vector<vf::Word> words;
+                    std::vector<double> heights;
+                    try {
+                    auto output = ocr.recognizeRegion(cap, live.paneX, live.paneY, live.paneW, live.paneH);
+                    for (auto word : output.words) {
+                        const vf::Box box = vf::desktopToCapture(cap.coordinates, word.bounds);
+                        word.bounds = vf::Box{box.x - live.paneX, box.y - live.paneY,
+                                              box.width, box.height};
+                        heights.push_back(word.bounds.height);
+                        words.push_back(std::move(word));
+                    }
+                    } catch (...) {
+                        postUpdate(command, L"OCR failed while reading this visual pane.",
+                                   {}, 0, true, false, false, true);
+                        continue;
+                    }
+                    std::sort(heights.begin(), heights.end());
+                    live.lineHeight = heights.empty() ? 20
+                        : std::max(8, int(std::lround(heights[heights.size() / 2])));
+                    live.index = vf::RasterSpatialIndex(live.lineHeight);
+                    live.sticky = vf::StickyLayerTracker(2, std::max(3.0, live.lineHeight * 0.3));
+                    live.index.insertObservation(live.paneId, 1, 0, vf::PanelInsets{}, words, ++live.frame);
+                    live.sticky.observe(groupFrameLines(words), 0);
+                    const auto telemetry = vf::scrollTelemetryAt(panePoint);
+                    double percent = -1.0;
+                    if (telemetry.supported && telemetry.viewSize > 0.0) {
+                        const double extent = double(live.paneH) * 100.0 / telemetry.viewSize;
+                        const double current = (telemetry.percent >= 0.0 ? telemetry.percent : 0.0) /
+                                               100.0 * std::max(0.0, extent - live.paneH);
+                        live.topBoundary = -int(std::lround(current));
+                        live.bottomBoundary = int(std::lround(extent - current));
+                        live.hasBounds = true;
+                        percent = telemetry.percent;
+                    }
+                    live.anchor = vf::captureStartAnchor(live.paneId, 0, live.paneH, live.index,
+                                                         0, live.lineHeight, percent);
+                    live.frames.add(live.frame,
+                                    static_cast<long long>(live.paneW) * live.paneH * 4);
+                    live.valid = true;
+                }
+
+                vf::ScanController controller;
+                vf::ScanConfig scanConfig;
+                scanConfig.paneHeight = live.paneH;
+                controller.setConfig(scanConfig);
+                const bool findAll = command.kind == RasterCommand::Kind::FindAll;
+                controller.setMode(findAll ? vf::ScanMode::FindAll : vf::ScanMode::FindNext);
+                vf::SearchDirection direction = command.kind == RasterCommand::Kind::Previous
+                    ? vf::SearchDirection::Up : vf::SearchDirection::Down;
+                controller.setDirection(direction);
+                const vf::TargetGate gate{true, true, true, true, live.paneId};
+                if (!controller.prepare(live.paneId, gate, live.offset)) {
+                    postUpdate(command, L"Visual pane target is unsupported.", {},
+                               0, true, false, false, true);
+                    continue;
+                }
+                if (!findAll && live.cursor >= 0 && live.cursorQuery == command.query)
+                    controller.setCursor(live.cursor);
+
+                const auto buildSample = [&]() {
+                    vf::StableSample sample;
+                    sample.visibleBegin = live.offset;
+                    sample.visibleEnd = live.offset + live.paneH;
+                    const auto blocks = live.index.blocks(live.paneId);
+                    vf::DocumentIndex document(blocks);
+                    for (const auto& hit : document.find(command.query)) {
+                        const vf::RasterRecord* rec = live.index.record(hit.block);
+                        if (!rec || rec->fixed) continue;
+                        if (rec->docTop < sample.visibleBegin || rec->docTop >= sample.visibleEnd)
+                            continue;
+                        sample.hits.push_back(vf::ObservedHit{hit, rec->docTop, rec->docBottom, true});
+                    }
+                    if (live.hasBounds) {
+                        sample.providerTopBoundary = live.topBoundary;
+                        sample.providerBottomBoundary = live.bottomBoundary;
+                    }
+                    return sample;
+                };
+                const auto visibleMatches = [&](std::optional<vf::Hit> selectedHit,
+                                                std::size_t& selectedIndex,
+                                                std::wstring& status) {
+                    std::vector<vf::Match> matches;
+                    selectedIndex = 0;
+                    const auto blocks = live.index.blocks(live.paneId);
+                    vf::DocumentIndex document(blocks);
+                    for (const auto& hit : document.find(command.query)) {
+                        const vf::RasterRecord* rec = live.index.record(hit.block);
+                        if (!rec) continue;
+                        std::optional<vf::Box> box;
+                        if (rec->fixed) {
+                            box = rec->lastFrameBox;
+                        } else if (rec->docTop >= live.offset && rec->docTop < live.offset + live.paneH) {
+                            box = live.index.frameBoxForHit(hit, live.offset, vf::PanelInsets{});
+                        }
+                        if (!box) continue;
+                        if (selectedHit && *selectedHit == hit) selectedIndex = matches.size();
+                        const vf::Box captureBox{live.paneX + box->x, live.paneY + box->y,
+                                                 box->width, box->height};
+                        vf::Match match;
+                        match.bounds = vf::captureToDesktop(live.coordinates, captureBox);
+                        match.regions = {match.bounds};
+                        matches.push_back(std::move(match));
+                    }
+                    status = vf::formatProgress(controller.progressSnapshot());
+                    return matches;
+                };
+
+                auto sample = buildSample();
+                if (!controller.observe(sample)) {
+                    postUpdate(command, L"Visual scan could not start from this pane.",
+                               {}, 0, true, false, false, true);
+                    continue;
+                }
+                std::wstring lastStatus = L"Searching the pixel pane...";
+                std::vector<vf::Match> lastMatches;
+                std::size_t lastSelected = 0;
+                bool finalFound = false, finalComplete = false, finalFailed = false;
+                bool finished = false;
+                std::wstring finalStatus;
+                for (int guard = 0; guard < 120 && !finished; ++guard) {
+                    if (cancelled()) { finished = true; finalStatus.clear(); break; }
+                    if (controller.state() == vf::ScanState::Reveal) {
+                        const auto candidate = controller.candidateHit();
+                        controller.confirmReveal();
+                        if (candidate) {
+                            live.cursor = candidate->top;
+                            live.cursorQuery = command.query;
+                        }
+                        std::size_t selected = 0;
+                        std::wstring status;
+                        lastMatches = visibleMatches(candidate ? std::optional<vf::Hit>(candidate->hit)
+                                                               : std::nullopt, selected, status);
+                        lastSelected = selected;
+                        if (!findAll) {
+                            finalFound = true;
+                            finalStatus = status;
+                            finished = true;
+                            postUpdate(command, finalStatus, lastMatches, lastSelected, false,
+                                       true, false, false);
+                            break;
+                        }
+                        postUpdate(command, status, lastMatches, selected, false, false, false, false);
+                        lastStatus = status;
+                        continue;
+                    }
+                    if (controller.state() == vf::ScanState::Observe) {
+                        controller.observe(buildSample());
+                        continue;
+                    }
+                    if (controller.state() == vf::ScanState::Advance) {
+                        const auto request = controller.advance();
+                        if (!request) {
+                            finalFailed = true;
+                            finalStatus = L"Visual movement blocked: foreground or pointer mismatch.";
+                            finished = true;
+                            break;
+                        }
+                        int delta = 0;
+                        if (request->kind == vf::MoveKind::AnchorJump) {
+                            delta = int(request->targetOffset - live.offset);
+                        } else {
+                            delta = request->direction == vf::SearchDirection::Down ? request->step
+                                                                                   : -request->step;
+                        }
+                        int targetOffset = live.offset + delta;
+                        if (live.hasBounds)
+                            targetOffset = std::clamp(targetOffset, live.topBoundary,
+                                                      live.bottomBoundary - live.paneH);
+                        delta = targetOffset - live.offset;
+                        const bool unchangedRequested = delta == 0;
+                        const vf::SearchDirection moveDirection = delta >= 0
+                            ? vf::SearchDirection::Down : vf::SearchDirection::Up;
+                        if (!unchangedRequested) {
+                            const int physicalStep = int(std::lround(
+                                std::abs(delta) * double(live.coordinates.screenHeight) /
+                                std::max(1, live.coordinates.imageHeight)));
+                            bool moved = vf::scrollPaneDirect(panePoint, moveDirection, physicalStep,
+                                                              live.paneH, live.lineHeight);
+                            if (!moved) {
+                                moved = vf::scrollPaneWheelFallback(
+                                    panePoint, moveDirection, physicalStep, targetRoot,
+                                    live.paneDesktop, live.lineHeight);
+                            }
+                            if (!moved) {
+                                finalFailed = true;
+                                finalStatus = L"Visual pane cannot scroll: direct scrolling unavailable.";
+                                finished = true;
+                                break;
+                            }
+                        }
+                        // Wait for a stable frame (two equal captures), allowing time for animation.
+                        vf::Capture settled;
+                        std::vector<unsigned char> settledPixels;
+                        const auto started = vf::Clock::now();
+                        std::vector<unsigned char> last;
+                        vf::Capture lastCapture;
+                        const int minimumWait = unchangedRequested ? 90 : 140;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(70));
+                        for (int poll = 0; poll < 24; ++poll) {
+                            if (cancelled()) break;
+                            vf::Capture cap = vf::captureScreen(command.monitor, vf::Ocr::maxDimension());
+                            auto pixels = copyPixels(*cap.bitmap);
+                            if (!last.empty() && frameChangeFraction(last, pixels) <= 0.00025 &&
+                                vf::milliseconds(started) >= minimumWait) {
+                                settled = std::move(cap);
+                                settledPixels = std::move(pixels);
+                                break;
+                            }
+                            last = pixels;
+                            lastCapture = std::move(cap);
+                            std::this_thread::sleep_for(std::chrono::milliseconds(28));
+                        }
+                        if (cancelled()) { finished = true; break; }
+                        if (settledPixels.empty()) {
+                            settled = std::move(lastCapture);
+                            settledPixels = std::move(last);
+                        }
+                        if (settledPixels.empty()) {
+                            finalFailed = true;
+                            finalStatus = L"Could not capture the visual pane.";
+                            finished = true;
+                            break;
+                        }
+                        const bool changed = frameChangeFraction(live.previousMonitor, settledPixels) > 0.0004;
+                        const vf::FrameBuffer oldView{live.previousMonitor.data(), live.monitorW,
+                                                      live.monitorH, 0};
+                        const vf::FrameBuffer newView{settledPixels.data(), live.monitorW,
+                                                      live.monitorH, 0};
+                        vf::PanelGeometry geometry;
+                        geometry.moving = vf::PanelArea{live.paneX, live.paneY, live.paneW, live.paneH};
+                        if (command.parentCheck) {
+                            if (live.paneX > 8)
+                                geometry.parent.push_back(vf::PanelArea{0, 0, live.paneX - 4, live.monitorH});
+                            if (live.paneX + live.paneW + 8 < live.monitorW)
+                                geometry.parent.push_back(vf::PanelArea{live.paneX + live.paneW + 4, 0,
+                                    live.monitorW - live.paneX - live.paneW - 4, live.monitorH});
+                        }
+                        vf::PanelMotionCheck check;
+                        if (changed)
+                            check = vf::verifyPanelMotion(oldView, newView, geometry,
+                                                          moveDirection, true, {}, 6.0);
+                        else {
+                            check.interiorStill = true;
+                            check.alignmentStatus = vf::AlignmentStatus::Confident;
+                        }
+                        const bool confident = check.interiorMoved;
+                        const vf::Alignment alignment{
+                            confident,
+                            check.alignmentStatus != vf::AlignmentStatus::NoOverlap &&
+                                check.alignmentStatus != vf::AlignmentStatus::InsufficientOverlap,
+                            check.alignmentStatus == vf::AlignmentStatus::Ambiguous ||
+                                check.alignmentStatus == vf::AlignmentStatus::InsufficientEvidence,
+                            false,
+                            confident ? check.dy : 0};
+                        int newOffset = live.offset;
+                        if (confident) {
+                            const auto newPane = cropPanePixels(settledPixels, live.monitorW,
+                                                                live.paneX, live.paneY, live.paneW, live.paneH);
+                            const vf::FrameBuffer oldPaneView{live.previousPane.data(), live.paneW,
+                                                              live.paneH, 0};
+                            const vf::FrameBuffer newPaneView{newPane.data(), live.paneW,
+                                                              live.paneH, 0};
+                            const int dy = check.dy;
+                            const bool agrees = vf::overlapPixelsAgree(oldPaneView, newPaneView,
+                                vf::PanelArea{0, 0, live.paneW, live.paneH}, dy);
+                            std::vector<vf::CropRect> dirty;
+                            if (!agrees)
+                                dirty = vf::detectChangedRegions(oldPaneView, newPaneView,
+                                    vf::PanelArea{0, 0, live.paneW, live.paneH}, dy);
+                            const auto plan = vf::planIncrementalOcr(live.paneW, live.paneH,
+                                vf::PanelInsets{}, dy, live.lineHeight, dirty, agrees);
+                            newOffset = live.offset + dy;
+                            std::vector<vf::Word> newWords;
+                            for (const auto& crop : plan.crops) {
+                                try {
+                                    auto output = ocr.recognizeRegion(settled, live.paneX + crop.x,
+                                        live.paneY + crop.y, crop.width, crop.height);
+                                    for (auto word : output.words) {
+                                        const vf::Box box =
+                                            vf::desktopToCapture(settled.coordinates, word.bounds);
+                                        word.bounds = vf::Box{box.x - live.paneX, box.y - live.paneY,
+                                                              box.width, box.height};
+                                        newWords.push_back(std::move(word));
+                                    }
+                                } catch (...) {
+                                    // Leave this dirty crop unread; coverage stays partial.
+                                }
+                            }
+                            if (!newWords.empty()) {
+                                auto outcome = live.sticky.observe(groupFrameLines(newWords), dy);
+                                for (const auto& newly : outcome.newlyFixed)
+                                    live.index.retireStationaryFlowAt(newly.text,
+                                        int(newly.frameBox.y), newOffset);
+                                live.index.replaceFixedLayer(live.paneId, 0, outcome.fixed);
+                                std::vector<vf::Word> flowWords;
+                                for (const auto& word : newWords) {
+                                    bool skip = false;
+                                    for (const auto& fixed : outcome.fixed)
+                                        if (word.bounds.y >= fixed.frameBox.y - 1 &&
+                                            word.bounds.y <= fixed.frameBox.y + fixed.frameBox.height + 1)
+                                            skip = true;
+                                    for (const auto& suppressed : outcome.suppressed)
+                                        if (word.bounds.y >= suppressed.frameBox.y - 1 &&
+                                            word.bounds.y <= suppressed.frameBox.y + suppressed.frameBox.height + 1)
+                                            skip = true;
+                                    if (!skip) flowWords.push_back(word);
+                                }
+                                live.index.insertObservation(live.paneId, 1, newOffset,
+                                                             vf::PanelInsets{}, flowWords, ++live.frame);
+                            }
+                            live.previousMonitor = std::move(settledPixels);
+                            live.previousPane = std::move(newPane);
+                            live.coordinates = settled.coordinates;
+                            live.offset = newOffset;
+                            live.frames.add(live.frame,
+                                static_cast<long long>(live.monitorW) * live.monitorH * 4);
+                        } else if (changed) {
+                            // Keep the last verified frame (parent motion or uncertain shift).
+                            live.previousMonitor = std::move(settledPixels);
+                            live.previousPane = cropPanePixels(live.previousMonitor, live.monitorW,
+                                                               live.paneX, live.paneY, live.paneW, live.paneH);
+                        }
+                        vf::MoveResult result;
+                        result.requestId = request->id;
+                        result.moved = changed && !unchangedRequested;
+                        result.unchanged = !result.moved;
+                        result.displacement = confident ? check.dy : 0;
+                        result.stableSample = confident || !result.moved;
+                        result.parentMovedUnexpectedly = check.parentMoved;
+                        vf::StableSample movedSample = buildSample();
+                        controller.settle(result, movedSample);
+                        if (controller.state() == vf::ScanState::Align) {
+                            controller.align(alignment);
+                            if (controller.state() == vf::ScanState::Index) controller.index();
+                            if (controller.state() == vf::ScanState::Observe)
+                                controller.observe(buildSample());
+                        } else if (controller.state() == vf::ScanState::Recover) {
+                            controller.recover();
+                        } else if (controller.state() == vf::ScanState::Paused) {
+                            controller.resume();
+                        } else if (controller.state() == vf::ScanState::Observe) {
+                            controller.observe(buildSample());
+                        }
+                        std::size_t selected = 0;
+                        std::wstring status;
+                        lastMatches = visibleMatches(std::nullopt, selected, status);
+                        lastStatus = status;
+                        postUpdate(command, status, lastMatches, selected, false, false, false, false);
+                        continue;
+                    }
+                    if (controller.state() == vf::ScanState::Recover) {
+                        if (!controller.recover()) { finished = true; finalFailed = true; break; }
+                        continue;
+                    }
+                    if (controller.state() == vf::ScanState::Paused) {
+                        if (!controller.resume()) { finished = true; finalFailed = true; break; }
+                        continue;
+                    }
+                    if (controller.state() == vf::ScanState::Finished) {
+                        finished = true;
+                        finalComplete = controller.complete();
+                        finalFailed = !finalComplete && controller.partial() &&
+                                      controller.stopReason() != vf::ScanStopReason::BoundaryReached;
+                        finalStatus = vf::formatProgress(controller.progressSnapshot());
+                        if (!controller.message().empty()) finalStatus += L" \u00B7 " + controller.message();
+                        break;
+                    }
+                    break;
+                }
+                if (cancelled()) continue;
+                std::size_t selected = 0;
+                std::wstring status;
+                lastMatches = visibleMatches(controller.selectedHit() ? std::optional<vf::Hit>(controller.selectedHit()->hit)
+                                                                      : std::nullopt,
+                                             selected, status);
+                const bool found = finalFound || controller.foundTarget();
+                const std::wstring finalText = finalStatus.empty() ? status : finalStatus;
+                const bool complete = finalComplete || controller.complete();
+                postUpdate(command, finalText, lastMatches, selected, true, found,
+                           complete, finalFailed && !found);
+            }
+            }
+            winrt::uninit_apartment();
+        } catch (const winrt::hresult_error& e) {
+            // Wake the UI with no structured error; regular OCR lane reports init failures.
+            (void)e;
+        } catch (...) {
+        }
+    }
     void addTray(bool notify) {
         NOTIFYICONDATAW data{sizeof(data)};
         data.hWnd = window_; data.uID = 1; data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
@@ -1171,6 +1935,11 @@ class Application {
             std::unique_ptr<DocumentRead> read(reinterpret_cast<DocumentRead*>(l));
             if (!session_.active() || !session_.acceptsFrame(read->revision)) return 0;
             applyDocumentResult(*read);
+            return 0;
+        }
+        case RasterMessage: {
+            std::unique_ptr<RasterUpdate> update(reinterpret_cast<RasterUpdate*>(l));
+            onRasterUpdate(*update);
             return 0;
         }
         case RevealMessage: {
@@ -1326,6 +2095,7 @@ public:
         addTray(options_.smokeOutput.empty() && !options_.quiet);
         worker_ = std::thread([this] { work(); });
         textWorker_ = std::thread([this] { textWork(); });
+        rasterWorker_ = std::thread([this] { rasterWork(); });
         startupMs_ = vf::milliseconds(launch_);
         if (!options_.smokeOutput.empty()) {
             SetTimer(window_,7,100,nullptr); SetTimer(window_,9,15000,nullptr);
@@ -1335,20 +2105,24 @@ public:
         exiting_ = true;
         stopFocusWatch(); stopScrollWatch();
         session_.close(); token_ = session_.revision().session;
+        rasterGeneration_.fetch_add(1);
         {
             std::lock_guard lock(mutex_);
             stopping_ = true; pending_.reset(); pendingText_.reset();
-            pendingDocument_.reset(); pendingReveal_.reset();
+            pendingDocument_.reset(); pendingReveal_.reset(); pendingRaster_.reset();
         }
-        condition_.notify_all(); textCondition_.notify_all(); frameCondition_.notify_all(); textDone_.notify_all();
+        condition_.notify_all(); textCondition_.notify_all(); frameCondition_.notify_all();
+        textDone_.notify_all(); rasterCondition_.notify_all();
         if (worker_.joinable()) worker_.join();
         if (textWorker_.joinable()) textWorker_.join();
+        if (rasterWorker_.joinable()) rasterWorker_.join();
         MSG message{};
-        while (PeekMessageW(&message,window_,CapturedMessage,RevealMessage,PM_REMOVE)) {
+        while (PeekMessageW(&message,window_,CapturedMessage,RasterMessage,PM_REMOVE)) {
             if (message.message == CapturedMessage) delete reinterpret_cast<Captured*>(message.lParam);
             else if (message.message == FinishedMessage) delete reinterpret_cast<Finished*>(message.lParam);
             else if (message.message == DocumentMessage) delete reinterpret_cast<DocumentRead*>(message.lParam);
             else if (message.message == RevealMessage) delete reinterpret_cast<RevealReply*>(message.lParam);
+            else if (message.message == RasterMessage) delete reinterpret_cast<RasterUpdate*>(message.lParam);
         }
         if (hotkeyRegistered_) UnregisterHotKey(window_,1);
         if (trayAdded_) {

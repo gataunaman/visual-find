@@ -50,6 +50,8 @@ The P0 release-boundary checks passed on the final build as well. `tests\p0_test
 
 The deterministic alignment and scan/coverage checks passed as well: the worked overlap example, confident/reverse/horizontal shifts, repetitive-row ambiguity, blank/zero-overlap/tiny-patch rejection, an edit inside the overlap; and coverage, gaps, unread OCR regions, boundary evidence, one-step movement, Find Next/Find All, cancellation, gates, recovery and revisiting (154 checks).
 
+The deterministic raster replay suite (`tests/raster_replay_tests.cpp`) passed **88 of 88** checks over generated image-only frames: panel interior vs parent motion, 480 px overlap reconstruction, repetitive/blank/zero-overlap uncertainty, one-pixel incremental crop equality with lower OCR pixel work, fixed vs moving sticky labels across ten captures, 100-view spatial-index stability with a three-frame bounded working set, Return after five inserted rows, third-occurrence revisit after a changed scroll increment, progressive status, and release check B's finite document, lazy-loading list and endless feed. The live `build\raster-workflow.exe` check on the unlocked desktop passed: a custom-painted 100-row image-only window with no text providers was searched with `Ctrl+Enter` to row 48 then row 86, `Ctrl+Shift+Enter` returned to row 48, `F8` restored the starting view, and search kept foreground/edit focus. These are single recorded runs on this machine; OCR accuracy on arbitrary fonts, small text, protected surfaces and custom scrolling implementations still depends on the live environment.
+
 The latest full application matrix run (24 December 2026) recorded passes for **Chrome browser text**, **Notepad**, **VS Code**, and **Raster image in Chrome**; each recognized the three `algorithm` occurrences, the `binary search` phrase and `Hello World`. The same run recorded fixture-side failures for **Edge browser text** and **Edge PDF viewer** (`Test fixture is covered by another window`), **Paused video frame in Chrome** (`fixture window unavailable`; the page title did not reach the expected state), and **Windows Settings** (`probe failed or target not visible`). Those statuses are kept as recorded outcomes rather than passes, and the probe rejects a covered fixture before Visual Find is exercised. Application-specific outcomes and capture/OCR timings are in [application-test-results.json](application-test-results.json). These checks capture visible test windows and exercise OCR; the separate desktop benchmark exercises the app's hotkey, interface, and lifecycle. Small editor text can be misrecognized even when other words and phrases match.
 
 ## Reproduce
@@ -61,6 +63,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Test
 .\build\VisualFind.Bench.exe
 .\build\native-workflow.exe
 .\build\control-workflow.exe
+.\build\raster-workflow.exe
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\app_matrix.ps1
 ```
 
