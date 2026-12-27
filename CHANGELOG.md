@@ -5,6 +5,7 @@ All notable changes are documented here. Format based on [Keep a Changelog](http
 ## [Unreleased]
 
 ### Added
+- Live scroll markers for raster scans: when the pane exposes a reliable document extent, clustered match positions from `markers.hpp` are drawn as ticks along the right edge of the monitor by the overlay, with thicker ticks for clusters and no markers when the extent is unreliable.
 - Live query refinements: `--semantic` runs offline passage ranking in the desktop app (English plus common Indonesian/Malay and Spanish power/display/billing terms) with literal-absence reporting; `--advanced` role filters now receive real UI Automation control types from the named-control reader (`button:save`, `checkbox:"automatic updates"` work live); visual copy actions preserve original OCR spelling/case/punctuation and fuzzy-hit copy text.
 - Live change sampling: a low-rate masked visual sample (about 0.7 s, `--no-live-changes` disables it) now detects edits inside a stationary target window in addition to the geometry refresh hook, using the 64×64 tile detector.
 - Stable selection remapping: inserting or deleting text before a selected occurrence in the same block now remaps the highlight by unique one-sided context; repeated identical contexts still report ambiguity without guessing.

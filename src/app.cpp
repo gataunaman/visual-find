@@ -15,6 +15,7 @@
 #include "preview.hpp"
 #include "semantic_search.hpp"
 #include "change_detect.hpp"
+#include "markers.hpp"
 #include "merge.hpp"
 #include "targeting.hpp"
 #include "pane_discovery.hpp"
@@ -126,6 +127,7 @@ struct RasterUpdate {
     bool found{};
     bool complete{};
     bool failed{};
+    std::vector<vf::OverlayMarker> markers;
 };
 struct PendingMove { uint64_t request{}; std::size_t index{}; bool wrapped{}; int direction{}; };
 // One lane's result for a session. The OCR lane may send a partial result (`final` false) before its
@@ -675,8 +677,9 @@ class Application {
             update.revision.session != session_.revision().session ||
             update.revision.layout != session_.revision().layout) return;
         const auto outline = currentPaneOutline();
-        if (!update.matches.empty())
-            overlayMs_ = overlay_->render(update.matches, update.selected, outline);
+        if (!update.matches.empty() || !update.markers.empty())
+            overlayMs_ = overlay_->render(update.matches, update.selected, outline,
+                                          update.markers);
         if (!update.matches.empty())
             SetWindowTextW(count_, (std::to_wstring(update.selected + 1) + L" / " +
                                     std::to_wstring(update.matches.size())).c_str());
@@ -1841,6 +1844,34 @@ class Application {
                 std::uint64_t generation{};
             } live;
 
+            const auto markerTicks = [&](const RasterCommand& command) {
+                std::vector<vf::OverlayMarker> ticks;
+                if (!live.valid || !live.hasBounds || live.bottomBoundary <= live.topBoundary ||
+                    command.query.empty())
+                    return ticks;
+                const auto blocks = live.index.blocks(live.paneId);
+                vf::DocumentIndex document(blocks);
+                std::vector<vf::MarkerHit> hits;
+                std::size_t sequence = 0;
+                for (const auto& hit : document.find(command.query)) {
+                    const vf::RasterRecord* record = live.index.record(hit.block);
+                    if (!record || record->fixed) continue;
+                    hits.push_back(vf::MarkerHit{++sequence, 1,
+                                                 0.5 * double(record->docTop + record->docBottom)});
+                }
+                if (hits.empty()) return ticks;
+                const vf::ContentExtent extent{true, double(live.topBoundary),
+                                               double(live.bottomBoundary - live.topBoundary)};
+                const double trackHeight = 300.0;
+                const auto track = vf::buildMarkerTrack(hits, trackHeight, extent, 4.0);
+                if (track.presentation == vf::MarkerPresentation::GroupedList) return ticks;
+                for (const auto& group : track.groups)
+                    for (const auto& cluster : group.clusters)
+                        if (cluster.position)
+                            ticks.push_back(vf::OverlayMarker{*cluster.position / trackHeight,
+                                                              int(cluster.count), false});
+                return ticks;
+            };
             const auto postUpdate = [&](const RasterCommand& command, std::wstring status,
                                         std::vector<vf::Match> matches, std::size_t selected,
                                         bool finished, bool found, bool complete, bool failed) {
@@ -1854,6 +1885,7 @@ class Application {
                 update->found = found;
                 update->complete = complete;
                 update->failed = failed;
+                update->markers = markerTicks(command);
                 post(RasterMessage, std::move(update));
             };
 

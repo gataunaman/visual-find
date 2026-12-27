@@ -4,6 +4,11 @@
 #include <optional>
 
 namespace vf {
+struct OverlayMarker {
+    double fraction{};  // 0 (document top) .. 1 (document bottom)
+    int count{1};
+    bool selected{};
+};
 class Overlay {
     HWND window_{};
     Coordinates coordinates_{};
@@ -76,15 +81,48 @@ public:
     }
     void hide() { ShowWindow(window_, SW_HIDE); }
     void release() { hide(); surface_.reset(); }
+    void markerTrack(const std::vector<OverlayMarker>& markers) {
+        if (markers.empty()) return;
+        const double trackX = double(coordinates_.left + coordinates_.screenWidth) - 12.0;
+        const double trackTop = double(coordinates_.top) + 4.0;
+        const double usable = std::max(1.0, double(coordinates_.screenHeight) - 8.0);
+        for (const auto& marker : markers) {
+            const double fraction = std::clamp(marker.fraction, 0.0, 1.0);
+            const int y = int(std::lround(trackTop + fraction * usable)) - surfaceTop_;
+            const int height = 2 + std::min(marker.count, 3);
+            const int left = int(std::lround(trackX)) - surfaceLeft_ - (marker.selected ? 2 : 0);
+            const int right = left + (marker.selected ? 10 : 8);
+            const unsigned alpha = marker.selected ? 245 : 220;
+            const unsigned red = marker.selected ? 35 : 255;
+            const unsigned green = marker.selected ? 130 : 194;
+            const unsigned blue = marker.selected ? 255 : 25;
+            for (int dy = -height / 2; dy <= height / 2; ++dy) {
+                const int py = y + dy;
+                if (py < 0 || py >= surface_->height) continue;
+                auto row = reinterpret_cast<uint32_t*>(surface_->pixels) +
+                           size_t(py) * surface_->width;
+                for (int x = std::max(0, left); x < std::min(right, surface_->width); ++x)
+                    row[x] = (alpha << 24) | ((red * alpha / 255) << 16) |
+                             ((green * alpha / 255) << 8) | (blue * alpha / 255);
+            }
+        }
+    }
     double render(const std::vector<Match>& matches, size_t selected,
-                  std::optional<Box> outline = std::nullopt) {
+                  std::optional<Box> outline = std::nullopt,
+                  const std::vector<OverlayMarker>& markers = {}) {
         const auto start = Clock::now();
-        if (matches.empty() && !outline) { hide(); return milliseconds(start); }
+        if (matches.empty() && !outline && markers.empty()) { hide(); return milliseconds(start); }
         Box extent{};
         bool hasExtent = false;
         for (const auto& match : matches) {
             if (!hasExtent) { extent = match.bounds; hasExtent = true; }
             else extent = unite(extent, match.bounds);
+        }
+        if (!markers.empty()) {
+            const Box track{coordinates_.left + coordinates_.screenWidth - 16.0,
+                            double(coordinates_.top), 16.0, double(coordinates_.screenHeight)};
+            if (!hasExtent) { extent = track; hasExtent = true; }
+            else extent = unite(extent, track);
         }
         if (outline) {
             if (!hasExtent) { extent = *outline; hasExtent = true; }
@@ -107,6 +145,7 @@ public:
         if (selected < matches.size())
             for (const auto& box : matches[selected].regions) rectangle(box, true);
         if (outline) outlineRectangle(*outline);
+        markerTrack(markers);
         POINT destination{surfaceLeft_, surfaceTop_}, source{0,0};
         SIZE size{surface_->width, surface_->height};
         BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
