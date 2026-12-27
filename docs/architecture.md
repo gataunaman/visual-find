@@ -59,6 +59,26 @@ The three-dot grip and noninteractive parts of the floating window return the na
 | `src/pane_discovery.hpp` | Live UI Automation pane/ancestor discovery under the pointer: bounds, roles, text/scroll support, stable pane paths and target identity for F6 cycling and replacement checks. |
 | `src/session.hpp` | Pure session lifetime: target identity, focus state, session/layout/frame/query revisions, navigation cancellation, and late-result acceptance. |
 | `src/overlay.hpp` | Click-through, non-activating, topmost layered window and premultiplied BGRA highlight rendering. |
+| `src/manual_tracking.hpp` | P2 manual-scroll alignment samples: burst debouncing keeps the last accepted anchor and newest pending frame, gaps are recorded when overlap cannot be established, and unrelated wheel events never extend the document. |
+| `src/query_cache.hpp` | P2 per-block normalized text cache keyed by block revision and normalization options, prefix narrowing, cached backspace results, and a trigram candidate index for larger documents. |
+| `src/change_detect.hpp` | P2 change detection beyond scrolling: provider/geometry/low-rate visual notifications coalesced into 64×64 tile diffs with localized-contrast sensitivity and search-bar/highlight exclusion. |
+| `src/invalidation.hpp` | P2 minimal reliable invalidation: classify translation/local edit/reflow/replacement, expand dirty regions to complete lines and phrase boundaries, and commit replacements atomically. |
+| `src/selection_sync.hpp` | P2 live selection reconciliation around `SelectionTracker` for document re-reads and row insertions/removals. |
+| `src/fuzzy.hpp` | P2 OCR-aware approximate matching with bounded weighted edit distance (visual substitutions, `rn`↔`m`), exact-first ranking, ambiguity labels and source-span mapping. |
+| `src/reading_order.hpp` | P2 OCR reading order and phrase boundaries: line grouping, persistent gutter column detection, headings, hard boundaries, soft wraps and hyphenation. |
+| `src/scheduler.hpp` | P2 resource scheduler: reveal > visible search > scan > speculative priorities, replaceable pending frames, bounded frame/anchor memory budgets and anchor-eviction navigation downgrade. |
+| `src/query.hpp` | P3 typed query representation and parser: role filters, quoted phrases, exclusions, case/whole-word/regex/OCR-variant modes, invalid-pattern reporting, bounded regex execution and Unicode source spans. |
+| `src/preview.hpp` | P3 lazy context previews built from original blocks with word-boundary trimming, pane/heading/location metadata and observation currency. |
+| `src/markers.hpp` | P3 scroll-range markers: reliable content-extent mapping, clustered display markers, segmented tracks and separate destination-scroll computation. |
+| `src/table_scan.hpp` | P3 horizontal traversal and wide tables: two-axis offsets/drift, frozen columns and headers, serpentine strip traversal, covered rectangles and inferred row/column identity. |
+| `src/nested_panels.hpp` | P3 nested pane chains with per-level anchors/transforms, child reacquisition, ancestor clip intersection and stale-handle guards. |
+| `src/actions.hpp` | P3 Copy Match/Line/Context from original spans, logical multi-rectangle output, recognized/corrected spelling labels and identity-checked focus action. |
+| `src/multi_window.hpp` | P3 per-target document sessions with fanned-out queries, independent revisions/progress, serialized foreground scans and cross-window publication guards. |
+| `src/screenshot_library.hpp` | P4 archived screenshot import queue, content-addressed image/path/block/word records, duplicate path handling, literal substring search and viewer-transformed boxes. |
+| `src/persistent_index.hpp` | P4 persistent document indexes keyed by file identity/content revision/extraction config/language and render geometry, with live reacquisition and anchor verification. |
+| `src/screen_history.hpp` | P4 previously seen screens stored as timestamped intervals collapsing unchanged views while preserving edits and recorded context. |
+| `src/visual_example.hpp` | P4 crop-based visual example search with scale variants, template matching, near-uniform rejection, overlap suppression and per-scale precision/recall. |
+| `src/semantic_search.hpp` | P4 offline semantic passage ranking with exact block revisions, supporting-passage highlights and absence reporting alongside exact search. |
 | `src/app.manifest` | Per-monitor V2 DPI awareness, x64 identity, and execution with the caller's privileges. |
 | `build.ps1` | Pinned C++/WinRT build tool, projection generation, compilation, search and model tests, and portable packaging. |
 
@@ -86,6 +106,10 @@ The selected result is an index into the visible match vector. Enter and Shift+E
 
 When the text lane finds a UI Automation `TextPattern` `Document` in a non-browser target (for example Notepad), it also extracts the document as line blocks in the background. The UI indexes those blocks and, once a query has document hits, shows `selected / total` and routes Enter/Shift+Enter through the directional navigator. The worker clones the text range, moves its endpoints in character units (a CRLF counts as one unit), compares the range text with the intended occurrence, calls `ScrollIntoView`, waits briefly, and returns fresh bounding rectangles clipped to both the target window and the searched monitor. Only a confirmed reveal commits the new selection; a failed reveal leaves the previous selection and highlights intact. A successful reveal starts an automatic refresh so the visible OCR highlights follow the scrolled view. Query edits, pausing and closing invalidate any pending reveal.
 
+## Live query modes, copy actions and selection reconciliation
+
+When `--advanced`, `--regex`, `--case-sensitive`, `--whole-words` or `--ocr-variants` is set, `src/app.cpp` compiles the query once per edit through `vf::QueryEngine` (`src/query.hpp`) and searches document blocks as nodes (keeping exclusions local to each block/control) and visible OCR words grouped by line. Invalid regex patterns are reported inline in the status line; ordinary input continues to use the literal `DocumentIndex`/`SearchIndex` paths untouched. `Ctrl+Shift+C` copies the selected occurrence from its original source span (through `DocumentIndex::pieces` for wrapped/multi-block hits), `Ctrl+Shift+L` copies its line and `Ctrl+Shift+K` copies surrounding context; the status line shows a short context excerpt for the selected document hit. On every document re-read `Application::applyDocumentResult` reconciles the stored `SelectionTracker` key against the new blocks and hits, follows the occurrence when rows are inserted above, and clears the drawn highlight while reporting removal instead of substituting an identical label.
+
 ## Lifetime and concurrency
 
 A named mutex in the current Windows session prevents duplicate instances. A second launch sends an activation message to the existing search window, which brings an open session's bar back with its query or opens a new session when none is active. The hidden search window receives the global hotkey and tray callbacks while idle. The worker waits on a condition variable when no capture is requested; there is no continuous desktop scan.
@@ -102,7 +126,7 @@ Tray exit unregisters the hotkey and removes the icon. Destruction wakes and joi
 
 Search tests cover normalization, phrase and substring behavior, line-region grouping, image scaling, and negative monitor coordinates using synthetic OCR words. They do not exercise the installed OCR engine or physical displays.
 
-The model, progress, merge, targeting, control-reader, alignment, scan and raster-replay tests run without OCR or a physical display; the interactive workflows (`native-workflow.exe`, `control-workflow.exe`, `raster-workflow.exe`) exercise real providers/app focus and the live pixel-only scanner on an unlocked desktop. See [performance](performance.md) and `application-test-results.json` for recorded results, hardware context, and untested cases. Those observations are not guarantees for arbitrary fonts, languages, applications, display layouts, or protected surfaces.
+The P2–P4 model tests (`tests/live_update_tests.cpp`, `tests/fuzzy_order_scheduler_tests.cpp`, `tests/p3_query_tests.cpp`, `tests/p3_complex_tests.cpp`, `tests/p4_retrieval_tests.cpp`, and `tests/app_selection_tests.cpp` for the live selection reconciliation path) exercise deterministic fixtures for every open checklist item without OCR or a physical display. The model, progress, merge, targeting, control-reader, alignment, scan and raster-replay tests also run without OCR or a physical display; the interactive workflows (`native-workflow.exe`, `control-workflow.exe`, `raster-workflow.exe`) exercise real providers/app focus and the live pixel-only scanner on an unlocked desktop. See [performance](performance.md) and `application-test-results.json` for recorded results, hardware context, and untested cases. Those observations are not guarantees for arbitrary fonts, languages, applications, display layouts, or protected surfaces.
 
 ## Live pixel-only scanner
 
