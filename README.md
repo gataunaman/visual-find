@@ -52,6 +52,7 @@ Use command-line arguments, or put them in a Windows shortcut's target:
 | `--ocr-variants` | Adds OCR-aware weighted approximate matching (visual substitutions such as `O`/`0`, `rn`/`m`) over OCR-derived text; provider text stays exact. |
 | `--semantic` | Ranks passages by meaning using the offline concept lexicon (English plus common Indonesian/Malay and Spanish power/display/billing terms) while keeping exact matches separate and reporting when the literal phrase is absent. |
 | `--no-live-changes` | Disables the low-rate visual change sample that normally watches the active pane for edits inside a stationary window. |
+| `--visual-example x,y,w,h` | Treats the monitor-relative rectangle as a cropped example icon, rejects near-uniform crops, and highlights repeated icon matches on the current screen across scale variants (weak hits are counted as candidates). |
 
 Without `--language`, Visual Find first tries the user's profile languages, then the first available installed OCR recognizer. These options are read when the first instance starts. Exit the existing instance before relaunching with different options.
 

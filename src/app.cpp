@@ -16,6 +16,7 @@
 #include "semantic_search.hpp"
 #include "change_detect.hpp"
 #include "markers.hpp"
+#include "visual_example.hpp"
 #include "merge.hpp"
 #include "targeting.hpp"
 #include "pane_discovery.hpp"
@@ -47,6 +48,8 @@ struct Options {
     UINT modifiers = MOD_CONTROL | MOD_SHIFT, key = 'F';
     std::wstring hotkey = L"Ctrl+Shift+F", language, smokeOutput;
     bool quiet{}, pageText = true, semantic{}, liveChanges = true;
+    int visualX = -1, visualY{}, visualW{}, visualH{};
+    bool hasVisualExample() const { return visualX >= 0 && visualW >= 3 && visualH >= 3; }
     vf::QueryOptions query;
 };
 Options parseOptions() {
@@ -66,6 +69,13 @@ Options parseOptions() {
         else if (argument == L"--ocr-variants") result.query.ocrVariants = true;
         else if (argument == L"--semantic") result.semantic = true;
         else if (argument == L"--no-live-changes") result.liveChanges = false;
+        else if (argument == L"--visual-example" && i + 1 < count) {
+            unsigned x{}, y{}, w{}, h{};
+            if (swscanf_s(args[++i], L"%u,%u,%u,%u", &x, &y, &w, &h) != 4 || w < 3 || h < 3)
+                throw std::runtime_error("Use --visual-example x,y,width,height (monitor-relative pixels)");
+            result.visualX = int(x); result.visualY = int(y);
+            result.visualW = int(w); result.visualH = int(h);
+        }
         else if (argument == L"--language" && i + 1 < count) result.language = args[++i];
         else if (argument == L"--smoke-test" && i + 1 < count) result.smokeOutput = args[++i];
         else if (argument == L"--hotkey" && i + 1 < count) {
@@ -87,7 +97,7 @@ Options parseOptions() {
                 start = end + 1;
             }
             if (!result.key || !result.modifiers) throw std::runtime_error("Hotkey needs a modifier and a letter or digit");
-        } else throw std::runtime_error("Options: --hotkey Ctrl+Alt+F, --language en-US, --quiet, --no-page-text, --advanced, --regex, --case-sensitive, --whole-words, --ocr-variants, --semantic");
+        } else throw std::runtime_error("Options: --hotkey Ctrl+Alt+F, --language en-US, --quiet, --no-page-text, --advanced, --regex, --case-sensitive, --whole-words, --ocr-variants, --semantic, --no-live-changes, --visual-example x,y,w,h");
     }
     return result;
 }
@@ -235,6 +245,7 @@ class Application {
     std::wstring preview_;
     std::wstring queryError_;
     std::wstring semanticNotice_;
+    std::wstring visualExampleStatus_;
     struct VisualCopy { std::wstring match, line, context; };
     std::vector<VisualCopy> visibleCopies_;
     std::vector<vf::Occurrence> mergedOccurrences_;
@@ -532,6 +543,61 @@ class Application {
         changeDetector_.setPane(1, pane);
         changeDetector_.setBaseline(frame, currentOverlayRects(coordinates));
         changeBaseline_ = true;
+    }
+    // Runs the optional visual-example template search from a monitor-relative crop on every
+    // accepted capture, reusing the visual locator boxes as normal overlay matches.
+    void runVisualExample(const vf::SessionRevision& revision, const vf::Coordinates& coordinates) {
+        if (!options_.hasVisualExample()) return;
+        std::shared_ptr<vf::Bitmap> bitmap;
+        {
+            std::lock_guard lock(mutex_);
+            if (frame_.revision == revision) bitmap = frame_.bitmap;
+        }
+        if (!bitmap || bitmap->width <= 0 || bitmap->height <= 0) return;
+        const vf::FrameBuffer frame{bitmap->pixels, bitmap->width, bitmap->height, bitmap->width * 4};
+        const vf::Box desktopCrop{
+            double(coordinates.left + options_.visualX), double(coordinates.top + options_.visualY),
+            double(options_.visualW), double(options_.visualH)};
+        const vf::Box captureCrop = vf::desktopToCapture(coordinates, desktopCrop);
+        vf::CropRect crop{int(std::lround(captureCrop.x)), int(std::lround(captureCrop.y)),
+                          std::max(3, int(std::lround(captureCrop.width))),
+                          std::max(3, int(std::lround(captureCrop.height)))};
+        crop.x = std::clamp(crop.x, 0, std::max(0, bitmap->width - 1));
+        crop.y = std::clamp(crop.y, 0, std::max(0, bitmap->height - 1));
+        crop.width = std::min(crop.width, bitmap->width - crop.x);
+        crop.height = std::min(crop.height, bitmap->height - crop.y);
+        if (crop.width < 3 || crop.height < 3) {
+            visualExampleStatus_ = L"Visual example crop is outside the monitor.";
+            matches_.clear(); visibleCopies_.clear(); render();
+            return;
+        }
+        const std::vector<vf::VisualFrame> frames{
+            vf::VisualFrame{1, frame, true, 100}};
+        const auto result = vf::searchVisualExample(frame, crop, frames);
+        if (!result.templateAccepted) {
+            visualExampleStatus_ = L"Visual example crop rejected (too uniform or too small).";
+            matches_.clear(); visibleCopies_.clear(); render();
+            return;
+        }
+        matches_.clear();
+        visibleCopies_.clear();
+        matches_.clear();
+        std::size_t candidates = 0;
+        for (const auto& found : result.matches) {
+            if (found.kind == vf::VisualMatchKind::Candidate) ++candidates;
+            const vf::Box desktop = vf::captureToDesktop(coordinates, found.box);
+            vf::Match match;
+            match.bounds = desktop;
+            match.regions.push_back(desktop);
+            matches_.push_back(std::move(match));
+            visibleCopies_.push_back({});
+        }
+        selection_ = 0;
+        visualExampleStatus_ = L"Visual example: " + std::to_wstring(matches_.size()) +
+                               L" match" + (matches_.size() == 1 ? L"" : L"es") +
+                               (candidates ? L" (" + std::to_wstring(candidates) + L" candidates)" : L"") +
+                               (result.archivedSkipped ? L" · archived frames skipped" : L"");
+        render();
     }
     void onVisualSample() {
         if (!options_.liveChanges || !changeBaseline_ || !session_.active() || exiting_) return;
@@ -1461,6 +1527,13 @@ class Application {
         const auto text = query();
         const auto beforeQuery = session_.revision().query;
         session_.editQuery(text);  // even before the first result, so stale query results stay stale
+        if (options_.hasVisualExample()) {
+            render();
+            setStatus((visualExampleStatus_.empty() ? std::wstring(L"Visual example search uses the crop from --visual-example.")
+                                                    : visualExampleStatus_) +
+                      L"\nEnter next occurrence   |   F5 refresh   |   Esc close");
+            return;
+        }
         if (querySpecial() && !options_.semantic) {
             queryEngine_.setQuery(text, options_.query);
             const auto& parsed = queryEngine_.parsed();
@@ -2511,6 +2584,8 @@ class Application {
                 armChangeBaseline(captured->revision, captured->coordinates);
                 if (options_.liveChanges && changeBaseline_)
                     SetTimer(window_, VisualSampleTimer, 700, nullptr);
+                if (options_.hasVisualExample())
+                    runVisualExample(captured->revision, captured->coordinates);
             }
             return 0;
         }
