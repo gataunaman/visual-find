@@ -63,6 +63,30 @@ try {
         & $compiler.Source @common tests\raster_replay_tests.cpp -o build\raster-replay-tests.exe -lnormaliz -luser32
         if ($LASTEXITCODE -ne 0) { throw 'Raster replay test compilation failed.' }
     }
+    if (Test-Path -LiteralPath 'tests\app_selection_tests.cpp') {
+        & $compiler.Source @common tests\app_selection_tests.cpp -o build\app-selection-tests.exe -lnormaliz -luser32
+        if ($LASTEXITCODE -ne 0) { throw 'App selection test compilation failed.' }
+    }
+    if (Test-Path -LiteralPath 'tests\live_update_tests.cpp') {
+        & $compiler.Source @common tests\live_update_tests.cpp -o build\live-update-tests.exe -lnormaliz -luser32
+        if ($LASTEXITCODE -ne 0) { throw 'Live update test compilation failed.' }
+    }
+    if (Test-Path -LiteralPath 'tests\fuzzy_order_scheduler_tests.cpp') {
+        & $compiler.Source @common tests\fuzzy_order_scheduler_tests.cpp -o build\fuzzy-order-scheduler-tests.exe -lnormaliz -luser32
+        if ($LASTEXITCODE -ne 0) { throw 'Fuzzy, reading-order and scheduler test compilation failed.' }
+    }
+    if (Test-Path -LiteralPath 'tests\p3_query_tests.cpp') {
+        & $compiler.Source @common tests\p3_query_tests.cpp -o build\p3-query-tests.exe -lnormaliz -luser32
+        if ($LASTEXITCODE -ne 0) { throw 'P3 query test compilation failed.' }
+    }
+    if (Test-Path -LiteralPath 'tests\p3_complex_tests.cpp') {
+        & $compiler.Source @common tests\p3_complex_tests.cpp -o build\p3-complex-tests.exe -lnormaliz -luser32
+        if ($LASTEXITCODE -ne 0) { throw 'P3 complex-target test compilation failed.' }
+    }
+    if (Test-Path -LiteralPath 'tests\p4_retrieval_tests.cpp') {
+        & $compiler.Source @common tests\p4_retrieval_tests.cpp -o build\p4-retrieval-tests.exe -lnormaliz -luser32
+        if ($LASTEXITCODE -ne 0) { throw 'P4 retrieval test compilation failed.' }
+    }
     if (Test-Path -LiteralPath 'tests\raster_workflow.cpp') {
         & $compiler.Source @common tests\raster_workflow.cpp -o build\raster-workflow.exe -s @libraries
         if ($LASTEXITCODE -ne 0) { throw 'Raster workflow probe compilation failed.' }
@@ -123,6 +147,30 @@ try {
         if (Test-Path -LiteralPath '.\build\raster-replay-tests.exe') {
             & '.\build\raster-replay-tests.exe'
             if ($LASTEXITCODE -ne 0) { throw 'Raster replay tests failed.' }
+        }
+        if (Test-Path -LiteralPath '.\build\app-selection-tests.exe') {
+            & '.\build\app-selection-tests.exe'
+            if ($LASTEXITCODE -ne 0) { throw 'App selection tests failed.' }
+        }
+        if (Test-Path -LiteralPath '.\build\live-update-tests.exe') {
+            & '.\build\live-update-tests.exe'
+            if ($LASTEXITCODE -ne 0) { throw 'Live update tests failed.' }
+        }
+        if (Test-Path -LiteralPath '.\build\fuzzy-order-scheduler-tests.exe') {
+            & '.\build\fuzzy-order-scheduler-tests.exe'
+            if ($LASTEXITCODE -ne 0) { throw 'Fuzzy, reading-order and scheduler tests failed.' }
+        }
+        if (Test-Path -LiteralPath '.\build\p3-query-tests.exe') {
+            & '.\build\p3-query-tests.exe'
+            if ($LASTEXITCODE -ne 0) { throw 'P3 query tests failed.' }
+        }
+        if (Test-Path -LiteralPath '.\build\p3-complex-tests.exe') {
+            & '.\build\p3-complex-tests.exe'
+            if ($LASTEXITCODE -ne 0) { throw 'P3 complex-target tests failed.' }
+        }
+        if (Test-Path -LiteralPath '.\build\p4-retrieval-tests.exe') {
+            & '.\build\p4-retrieval-tests.exe'
+            if ($LASTEXITCODE -ne 0) { throw 'P4 retrieval tests failed.' }
         }
     }
     if ($Package) {

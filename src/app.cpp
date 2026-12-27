@@ -9,6 +9,7 @@
 #include "native_reader.hpp"
 #include "control_reader.hpp"
 #include "progress.hpp"
+#include "selection.hpp"
 #include "merge.hpp"
 #include "targeting.hpp"
 #include "pane_discovery.hpp"
@@ -218,6 +219,8 @@ class Application {
     std::unique_ptr<vf::DocumentIndex> documentIndex_;
     std::vector<vf::Hit> documentHits_;
     vf::Navigator navigator_;
+    vf::SelectionTracker selectionTracker_;
+    std::wstring preview_;
     std::vector<vf::Occurrence> mergedOccurrences_;
     std::vector<vf::Word> mergedVisualWords_;
     std::unordered_map<vf::Id, std::vector<vf::Box>> documentRegions_;
@@ -303,6 +306,11 @@ class Application {
                     const HWND next = GetNextDlgTabItem(app->window_, window, GetKeyState(VK_SHIFT) < 0);
                     if (next) SetFocus(next);
                     return 0;
+                }
+                if (GetKeyState(VK_CONTROL) < 0 && GetKeyState(VK_SHIFT) < 0) {
+                    if (w == 'C') { app->copyOccurrence(0); return 0; }
+                    if (w == 'L') { app->copyOccurrence(1); return 0; }
+                    if (w == 'K') { app->copyOccurrence(2); return 0; }
                 }
                 if (w == VK_RETURN) {
                     if (window == app->edit_) {
@@ -452,6 +460,7 @@ class Application {
         documentIndex_.reset();
         documentHits_.clear();
         navigator_.clear();
+        selectionTracker_.clear();
         navigating_ = false;
         pendingMove_ = {};
         documentRegions_.clear();
@@ -459,6 +468,7 @@ class Application {
         mergedOccurrences_.clear();
         mergedVisualWords_.clear();
         notice_.clear();
+        preview_.clear();
         ShowWindow(stop_, SW_HIDE);
         std::lock_guard lock(mutex_);
         pendingDocument_.reset();
@@ -592,11 +602,104 @@ class Application {
         }
         mergedOccurrences_ = vf::mergeOccurrences(text, visuals, structured);
     }
+    // Records the active navigator occurrence as a stable selection key (block identity, source
+    // span and context) so later document re-reads and row insertions/removals reconcile it.
+    static bool setClipboard(const std::wstring& text) {
+        if (!OpenClipboard(window_)) return false;
+        EmptyClipboard();
+        const SIZE_T bytes = (text.size() + 1) * sizeof(wchar_t);
+        HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        bool ok = false;
+        if (memory) {
+            if (void* target = GlobalLock(memory)) {
+                memcpy(target, text.c_str(), bytes);
+                GlobalUnlock(memory);
+                ok = SetClipboardData(CF_UNICODETEXT, memory) != nullptr;
+            }
+            if (!ok) GlobalFree(memory);
+        }
+        CloseClipboard();
+        return ok;
+    }
+    // Copies the selected occurrence from original source spans: mode 0 = match, 1 = whole line,
+    // 2 = surrounding context. Wrapped/multi-block hits are emitted in logical reading order.
+    void copyOccurrence(int mode) {
+        const auto text = query();
+        std::wstring output;
+        if (documentIndex_) {
+            const auto hit = navigator_.selected();
+            const auto* startBlock = hit ? documentIndex_->block(hit->block) : nullptr;
+            if (hit && startBlock) {
+                if (mode == 1) {
+                    output = startBlock->original;
+                } else if (mode == 0) {
+                    const auto pieces = documentIndex_->pieces(*hit, text);
+                    if (pieces.empty()) {
+                        output = vf::sourceText(*startBlock, hit->begin,
+                                                std::min<std::uint32_t>(hit->end, startBlock->normalized.size()));
+                    } else {
+                        for (const auto& piece : pieces) {
+                            const auto* block = documentIndex_->block(piece.hit.block);
+                            if (!block) continue;
+                            const auto part = vf::sourceText(*block, piece.begin, piece.end);
+                            if (part.empty()) continue;
+                            if (!output.empty() && output.back() != L'-') output += L' ';
+                            output += part;
+                        }
+                    }
+                } else {
+                    const auto span = vf::selectionSourceSpan(*startBlock, *hit);
+                    const std::size_t pad = 24;
+                    const std::size_t begin = span.first > pad ? span.first - pad : 0;
+                    const std::size_t end = std::min(startBlock->original.size(), std::size_t(span.second) + pad);
+                    output = startBlock->original.substr(begin, end - begin);
+                }
+            }
+        } else if (index_ && !matches_.empty() && selection_ < matches_.size()) {
+            const auto spans = index_->findSpans(text);
+            if (selection_ < spans.size()) {
+                const auto& span = spans[selection_];
+                const auto& normalized = index_->text();
+                if (mode == 1) {
+                    const std::size_t begin = normalized.rfind(L' ', span.begin);
+                    const std::size_t end = normalized.find(L' ', span.end);
+                    output = normalized.substr(begin == std::wstring::npos ? 0 : begin + 1,
+                                               (end == std::wstring::npos ? normalized.size() : end) -
+                                               (begin == std::wstring::npos ? 0 : begin + 1));
+                } else if (mode == 2) {
+                    const std::size_t pad = 24;
+                    const std::size_t begin = span.begin > pad ? span.begin - pad : 0;
+                    const std::size_t end = std::min(normalized.size(), span.end + pad);
+                    output = normalized.substr(begin, end - begin);
+                } else {
+                    output = normalized.substr(span.begin, span.end - span.begin);
+                }
+            }
+        }
+        if (output.empty()) {
+            setStatus(L"Nothing selected to copy.\nCtrl+Shift+C match | Ctrl+Shift+L line | Ctrl+Shift+K context");
+            return;
+        }
+        const bool ok = setClipboard(output);
+        preview_ = output.size() > 80 ? output.substr(0, 77) + L"..." : output;
+        notice_ = ok ? (mode == 0 ? L"Copied match" : mode == 1 ? L"Copied line" : L"Copied context")
+                     : L"Could not open the clipboard";
+        updateSearch();
+    }
+    void trackNavigatorSelection() {
+        if (!documentIndex_ || !navigator_.hasSelection()) { selectionTracker_.clear(); return; }
+        const auto hit = navigator_.selected();
+        const auto* block = hit ? documentIndex_->block(hit->block) : nullptr;
+        if (hit && block && hit->end <= block->normalized.size()) {
+            selectionTracker_.select(*block, *hit, navigator_.selectedIndex() + 1);
+        }
+    }
     void recomputeDocumentHits(std::optional<vf::Hit> preserve) {
         const auto text = query();
         documentHits_ = documentIndex_ ? documentIndex_->find(text) : std::vector<vf::Hit>{};
         if (documentHits_.empty()) {
             navigator_.setHits({});
+            if (!selectionTracker_.hasSelection()) selectionTracker_.clear();
             recomputeMerged();
             return;
         }
@@ -610,6 +713,7 @@ class Application {
             for (std::size_t boundary = 0; boundary + 1 < documentHits_.size(); ++boundary)
                 navigator_.markGap(boundary);
         }
+        trackNavigatorSelection();
         recomputeMerged();
     }
     void applyDocumentResult(DocumentRead& message) {
@@ -617,6 +721,7 @@ class Application {
             documentIndex_.reset();
             documentHits_.clear();
             navigator_.clear();
+            selectionTracker_.clear();
             documentRegions_.clear();
             documentPartial_ = false;
             mergedOccurrences_.clear();
@@ -630,7 +735,36 @@ class Application {
         for (std::size_t i = 0; i < blocks.size() && i < message.regions.size(); ++i)
             if (!message.regions[i].empty()) documentRegions_[blocks[i].id] = message.regions[i];
         documentPartial_ = message.partial;
-        recomputeDocumentHits(previous);
+        if (selectionTracker_.hasSelection() && !query().empty()) {
+            // Re-read / row insertion / removal: reconcile the selected occurrence by identity,
+            // mapped source span, then unique context; never substitute identical text after
+            // removal, and clear the drawn highlight while keeping the former logical position.
+            auto hits = documentIndex_->find(query());
+            const auto reconciliation = selectionTracker_.reconcile(blocks, hits);
+            documentHits_ = hits;
+            if (hits.empty()) {
+                navigator_.setHits({});
+            } else if (reconciliation.status == vf::SelectionStatus::Preserved ||
+                       reconciliation.status == vf::SelectionStatus::Remapped) {
+                navigator_.setHits(hits, std::min(reconciliation.ordinal - 1, hits.size() - 1),
+                                   !documentPartial_);
+            } else {
+                const std::size_t former = selectionTracker_.formerOrdinal();
+                navigator_.setHits(hits, std::min(former ? former - 1 : 0, hits.size() - 1),
+                                   !documentPartial_);
+            }
+            if (documentPartial_) {
+                for (std::size_t boundary = 0; boundary + 1 < documentHits_.size(); ++boundary)
+                    navigator_.markGap(boundary);
+            }
+            if (reconciliation.status == vf::SelectionStatus::Removed)
+                notice_ = L"Selected occurrence was removed; highlight cleared.";
+            else if (reconciliation.status == vf::SelectionStatus::Ambiguous)
+                notice_ = reconciliation.message;
+            recomputeMerged();
+        } else {
+            recomputeDocumentHits(previous);
+        }
         if (ready_) updateSearch(); else { recomputeMerged(); render(); }
     }
     void navigateDocument(int direction) {
@@ -916,7 +1050,9 @@ class Application {
         session_.editQuery(text);  // even before the first result, so stale query results stay stale
         if (session_.revision().query != beforeQuery) {
             notice_.clear();
+            preview_.clear();
             cancelPendingReveal();
+            selectionTracker_.clear();
             if (documentIndex_) recomputeDocumentHits(std::nullopt);
         }
         if (!ready_ || !index_) return;
@@ -943,7 +1079,9 @@ class Application {
                         (documentHits_.size() == 1 ? L" match in the document" : L" matches in the document");
             }
         }
-        if (!notice_.empty()) state = notice_;
+        if (!preview_.empty() && !notice_.empty()) state = notice_ + L" · " + preview_;
+        else if (!notice_.empty()) state = notice_;
+        else if (!preview_.empty()) state += (state.empty() ? L"" : L" · ") + preview_;
         else if (loading_) state = state.empty() ? L"Reading more text..." : state + L" Still reading...";
         setStatus(state.empty() ? std::wstring(keys) : state + L"\n" + keys);
     }
@@ -971,7 +1109,9 @@ class Application {
         if (!documentHits_.empty()) {
             std::vector<vf::Match> display;
             std::optional<std::size_t> selectedDisplay;
-            const auto selectedHit = navigator_.selected();
+            const bool selectionCleared = selectionTracker_.removed();
+            const auto selectedHit = selectionCleared ? std::optional<vf::Hit>{}
+                                                      : navigator_.selected();
             for (const auto& occurrence : mergedOccurrences_) {
                 if (occurrence.regions.empty()) continue;
                 if (!(occurrence.bounds.width > 0 && occurrence.bounds.height > 0)) continue;
@@ -1965,6 +2105,10 @@ class Application {
                     const auto hit = documentHits_[pendingMove_.index];
                     documentRegions_[hit.block] = reply->result.regions;
                 }
+                trackNavigatorSelection();
+                const auto hit = documentHits_[pendingMove_.index];
+                if (const auto* block = documentIndex_ ? documentIndex_->block(hit.block) : nullptr)
+                    preview_ = vf::selectionExcerpt(*block, hit, 20);
                 recomputeMerged();
             }
             refreshPixels(true);
