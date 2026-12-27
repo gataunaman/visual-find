@@ -529,6 +529,8 @@ public:
             result.supported = true;
             result.partial = partial_;
             result.blocks = blocks_;
+            result.controlTypes.reserve(types_.size());
+            for (const auto type : types_) result.controlTypes.push_back(static_cast<int>(type));
             return result;
         } catch (const std::exception& e) {
             reset();

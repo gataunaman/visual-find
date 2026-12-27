@@ -17,6 +17,9 @@ struct NativeReadResult {
     std::vector<Block> blocks;
     // Parallel to blocks: current clipped screen rectangles when the reader already knows them.
     std::vector<std::vector<Box>> regions;
+    // Parallel to blocks for named-control reads: UI Automation control type per block. Empty for
+    // TextPattern documents, whose blocks are plain provider text.
+    std::vector<int> controlTypes;
     std::wstring error;
 };
 

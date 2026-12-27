@@ -182,30 +182,67 @@ public:
               {L"decreases", 1.0}, {L"cut", 0.9}, {L"cuts", 0.9}, {L"less", 0.75},
               {L"minimize", 0.9}, {L"save", 0.95}, {L"saves", 0.95}, {L"saver", 0.95},
               {L"saving", 0.95}, {L"limit", 0.7}, {L"limits", 0.7}, {L"limiting", 0.7},
-              {L"dim", 0.8}, {L"turn down", 0.95}, {L"cut down", 0.9}}});
+              {L"dim", 0.8}, {L"turn down", 0.95}, {L"cut down", 0.9},
+              // Indonesian / Malay
+              {L"kurangi", 1.0}, {L"mengurangi", 1.0}, {L"hemat", 0.95}, {L"menghemat", 0.95},
+              {L"rendah", 0.8}, {L"merendahkan", 0.8}, {L"matikan", 0.9}, {L"kecilkan", 0.9},
+              // Spanish
+              {L"reducir", 1.0}, {L"bajar", 0.95}, {L"disminuir", 0.95},
+              {L"ahorrar", 0.95}, {L"menos", 0.75}, {L"apagar", 0.9}}});
         add({L"energy", 1.6,
              {{L"power", 1.0}, {L"energy", 0.9}, {L"battery", 0.95}, {L"batteries", 0.95},
               {L"electricity", 0.65}, {L"electrical", 0.65}, {L"charge", 0.7},
               {L"charges", 0.7}, {L"watt", 0.7}, {L"watts", 0.7}, {L"kilowatt", 0.65},
-              {L"drain", 0.75}, {L"drains", 0.75}}});
+              {L"drain", 0.75}, {L"drains", 0.75},
+              // Indonesian / Malay
+              {L"daya", 1.0}, {L"energi", 0.9}, {L"baterai", 0.95}, {L"batre", 0.85},
+              {L"listrik", 0.65}, {L"cas", 0.7},
+              // Spanish
+              {L"energía", 1.0}, {L"energia", 1.0}, {L"batería", 0.95}, {L"bateria", 0.95},
+              {L"electricidad", 0.65}, {L"carga", 0.7}, {L"vatio", 0.7}}});
         add({L"usage", 1.35,
              {{L"use", 1.0}, {L"uses", 0.95}, {L"using", 1.0}, {L"usage", 0.95},
               {L"consumption", 0.95}, {L"consume", 0.9}, {L"consumes", 0.9},
-              {L"spending", 0.6}, {L"drain", 0.7}, {L"drains", 0.7}}});
+              {L"spending", 0.6}, {L"drain", 0.7}, {L"drains", 0.7},
+              // Indonesian / Malay
+              {L"pakai", 1.0}, {L"memakai", 1.0}, {L"penggunaan", 0.95}, {L"konsumsi", 0.95},
+              {L"pemakaian", 0.9},
+              // Spanish
+              {L"uso", 1.0}, {L"usar", 1.0}, {L"consumo", 0.95}, {L"gasto", 0.8}}});
         add({L"display", 0.8,
              {{L"display", 0.9}, {L"screen", 0.9}, {L"brightness", 1.0}, {L"monitor", 0.8},
-              {L"backlight", 0.9}, {L"panel", 0.7}}});
+              {L"backlight", 0.9}, {L"panel", 0.7},
+              // Indonesian / Malay
+              {L"layar", 0.9}, {L"kecerahan", 1.0}, {L"terang", 0.8}, {L"redup", 0.8},
+              // Spanish
+              {L"pantalla", 0.9}, {L"brillo", 1.0}, {L"luminosidad", 0.9}}});
         add({L"money", 0.5,
              {{L"bill", 0.8}, {L"bills", 0.8}, {L"cost", 0.8}, {L"costs", 0.8},
-              {L"price", 0.7}, {L"money", 0.6}, {L"monthly", 0.5}, {L"payment", 0.6}}});
+              {L"price", 0.7}, {L"money", 0.6}, {L"monthly", 0.5}, {L"payment", 0.6},
+              // Indonesian / Malay
+              {L"tagihan", 0.8}, {L"biaya", 0.8}, {L"harga", 0.7}, {L"bayar", 0.6},
+              // Spanish
+              {L"factura", 0.8}, {L"coste", 0.8}, {L"costo", 0.8}, {L"precio", 0.7},
+              {L"pago", 0.6}}});
         add({L"setting", 0.9,
              {{L"setting", 1.0}, {L"settings", 1.0}, {L"option", 0.8}, {L"options", 0.8},
               {L"toggle", 0.9}, {L"switch", 0.8}, {L"enable", 0.9}, {L"enabled", 0.9},
               {L"turn on", 1.0}, {L"mode", 0.8}, {L"slider", 0.8}, {L"adjust", 0.8},
-              {L"adjusting", 0.8}}});
+              {L"adjusting", 0.8},
+              // Indonesian / Malay
+              {L"pengaturan", 1.0}, {L"atur", 1.0}, {L"mengatur", 1.0}, {L"opsi", 0.8},
+              {L"sakelar", 0.85}, {L"aktifkan", 0.9}, {L"nonaktifkan", 0.9}, {L"geser", 0.8},
+              // Spanish
+              {L"configuración", 1.0}, {L"configuracion", 1.0}, {L"ajuste", 0.9},
+              {L"ajustar", 0.9}, {L"opción", 0.8}, {L"opcion", 0.8}, {L"activar", 0.9},
+              {L"desactivar", 0.9}, {L"interruptor", 0.85}, {L"modo", 0.8}}});
         add({L"life", 0.5,
              {{L"life", 0.9}, {L"extend", 0.8}, {L"extends", 0.8}, {L"longer", 0.7},
-              {L"duration", 0.6}}});
+              {L"duration", 0.6},
+              // Indonesian / Malay
+              {L"umur", 0.8}, {L"usia", 0.7}, {L"tahan", 0.7}, {L"durasi", 0.6},
+              // Spanish
+              {L"vida", 0.8}, {L"durar", 0.6}, {L"duración", 0.6}, {L"duracion", 0.6}}});
     }
 };
 

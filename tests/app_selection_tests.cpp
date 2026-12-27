@@ -86,8 +86,8 @@ static void testRemovedSelectedRowClearsHighlight() {
           "removed row is not resurrected");
 }
 
-static void testEditedBlockReportsRemovalWithoutGuessing() {
-    std::cout << "-- live re-read: context-changing edit reports removal instead of guessing --\n";
+static void testEditedBlockRemapsShiftedSpan() {
+    std::cout << "-- live re-read: edit before selection remaps the shifted span --\n";
     std::vector<Block> before = {row(1, L"alpha target omega")};
     DocumentIndex initial(before);
     auto hits = initial.find(L"target");
@@ -97,18 +97,30 @@ static void testEditedBlockReportsRemovalWithoutGuessing() {
     check(tracker.select(initial.blocks()[0], hits[0], 1), "selected target in block 1");
 
     std::vector<Block> after = {row(1, L"prefix alpha target omega")};
-    bool cleared = false;
+    bool cleared = true;
     auto result = applyDocumentResult(after, L"target", tracker, navigator, hits, cleared);
-    check(result.status == SelectionStatus::Removed, "ambiguous edit does not guess another hit");
-    check(cleared, "removed selection clears the drawn highlight");
+    check(result.status == SelectionStatus::Remapped, "shifted span is remapped after prefix insert");
+    check(result.ordinal == 1 && !cleared && tracker.highlightActive(),
+          "remapped occurrence stays selected and highlighted");
     check(navigator.selected() && navigator.selected()->begin == 13,
-          "the new hit at the former logical position is not drawn as selected");
+          "mapped span points at the moved hit");
+
+    std::vector<Block> repeated = {row(1, L"target abcd target abcd target abcd")};
+    DocumentIndex repeatedIndex(repeated);
+    auto repeatedHits = repeatedIndex.find(L"target");
+    SelectionTracker repeatTracker;
+    check(repeatTracker.select(repeatedIndex.blocks()[0], repeatedHits[0], 1), "selected first repeated target");
+    auto repeatResult = applyDocumentResult(
+        {row(1, L"prefix target abcd target abcd target abcd")}, L"target",
+        repeatTracker, navigator, repeatedHits, cleared);
+    check(repeatResult.status == SelectionStatus::Ambiguous,
+          "repeated targets with identical context report ambiguity instead of guessing");
 }
 
 int main() {
     testInsertTenRowsAboveSelection();
     testRemovedSelectedRowClearsHighlight();
-    testEditedBlockReportsRemovalWithoutGuessing();
+    testEditedBlockRemapsShiftedSpan();
     std::cout << (failures ? "FAILED " : "OK ") << (total - failures) << "/" << total
               << " checks\n";
     return failures ? 1 : 0;

@@ -223,6 +223,27 @@ public:
                     contextual.push_back(i);
             if (contextual.size() == 1) return acceptAt(contextual[0], SelectionStatus::Remapped);
             if (contextual.size() > 1) return ambiguous(std::move(contextual));
+
+            // 4. Known edit before/after the selection inside one block: an inserted or removed
+            // prefix shifts offsets and changes one side's context window, while the other side
+            // (and the matched length) still agrees. Accept only a unique candidate; genuinely
+            // repeated text remains ambiguous/removed rather than guessed.
+            std::vector<std::size_t> oneSided;
+            for (std::size_t i = 0; i < hits.size(); ++i) {
+                const Hit& hit = hits[i];
+                if (hit.block != target.block || hit.begin >= hit.end ||
+                    hit.end > block->normalized.size() ||
+                    (hit.end - hit.begin) != (target.end - target.begin))
+                    continue;
+                const SelectionKey candidate = makeSelectionKey(*block, hit);
+                const bool rightAgrees = !target.rightContext.empty() &&
+                                         candidate.rightContext == target.rightContext;
+                const bool leftAgrees = !target.leftContext.empty() &&
+                                        candidate.leftContext == target.leftContext;
+                if (rightAgrees || leftAgrees) oneSided.push_back(i);
+            }
+            if (oneSided.size() == 1) return acceptAt(oneSided[0], SelectionStatus::Remapped);
+            if (oneSided.size() > 1) return ambiguous(std::move(oneSided));
         }
 
         // The occurrence is gone. Keep the former logical position but never substitute another

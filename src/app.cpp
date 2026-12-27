@@ -13,6 +13,8 @@
 #include "query.hpp"
 #include "fuzzy.hpp"
 #include "preview.hpp"
+#include "semantic_search.hpp"
+#include "change_detect.hpp"
 #include "merge.hpp"
 #include "targeting.hpp"
 #include "pane_discovery.hpp"
@@ -36,14 +38,14 @@ constexpr UINT CapturedMessage = WM_APP + 1, FinishedMessage = WM_APP + 2;
 constexpr UINT TrayMessage = WM_APP + 3, ScrollMessage = WM_APP + 4, FocusMessage = WM_APP + 5;
 constexpr UINT DocumentMessage = WM_APP + 6, RevealMessage = WM_APP + 7, RasterMessage = WM_APP + 8;
 constexpr UINT GeometryMessage = WM_APP + 9;
-constexpr UINT_PTR ScrollDebounceTimer = 10, ScrollMaxTimer = 11;
+constexpr UINT_PTR ScrollDebounceTimer = 10, ScrollMaxTimer = 11, VisualSampleTimer = 12;
 constexpr int SearchId = 100, PreviousId = 101, NextId = 102, RefreshId = 103, CloseId = 104,
               StopId = 105;
 constexpr int TraySearchId = 201, TrayExitId = 202;
 struct Options {
     UINT modifiers = MOD_CONTROL | MOD_SHIFT, key = 'F';
     std::wstring hotkey = L"Ctrl+Shift+F", language, smokeOutput;
-    bool quiet{}, pageText = true;
+    bool quiet{}, pageText = true, semantic{}, liveChanges = true;
     vf::QueryOptions query;
 };
 Options parseOptions() {
@@ -61,6 +63,8 @@ Options parseOptions() {
         else if (argument == L"--case-sensitive") result.query.caseSensitive = true;
         else if (argument == L"--whole-words") result.query.wholeWords = true;
         else if (argument == L"--ocr-variants") result.query.ocrVariants = true;
+        else if (argument == L"--semantic") result.semantic = true;
+        else if (argument == L"--no-live-changes") result.liveChanges = false;
         else if (argument == L"--language" && i + 1 < count) result.language = args[++i];
         else if (argument == L"--smoke-test" && i + 1 < count) result.smokeOutput = args[++i];
         else if (argument == L"--hotkey" && i + 1 < count) {
@@ -82,7 +86,7 @@ Options parseOptions() {
                 start = end + 1;
             }
             if (!result.key || !result.modifiers) throw std::runtime_error("Hotkey needs a modifier and a letter or digit");
-        } else throw std::runtime_error("Options: --hotkey Ctrl+Alt+F, --language en-US, --quiet, --no-page-text, --advanced, --regex, --case-sensitive, --whole-words, --ocr-variants");
+        } else throw std::runtime_error("Options: --hotkey Ctrl+Alt+F, --language en-US, --quiet, --no-page-text, --advanced, --regex, --case-sensitive, --whole-words, --ocr-variants, --semantic");
     }
     return result;
 }
@@ -96,6 +100,7 @@ struct DocumentRead {
     bool partial{};
     std::vector<vf::Block> blocks;
     std::vector<std::vector<vf::Box>> regions;  // parallel to blocks when known
+    std::vector<int> controlTypes;              // parallel to blocks for named controls; empty for text documents
 };
 struct RevealReply { vf::SessionRevision revision; uint64_t request{}; vf::RevealResult result; };
 struct RasterCommand {
@@ -223,11 +228,17 @@ class Application {
     vf::Navigator navigator_;
     vf::SelectionTracker selectionTracker_;
     vf::QueryEngine queryEngine_;
+    vf::ChangeDetector changeDetector_;
+    bool changeBaseline_{};
     std::wstring preview_;
     std::wstring queryError_;
+    std::wstring semanticNotice_;
+    struct VisualCopy { std::wstring match, line, context; };
+    std::vector<VisualCopy> visibleCopies_;
     std::vector<vf::Occurrence> mergedOccurrences_;
     std::vector<vf::Word> mergedVisualWords_;
     std::unordered_map<vf::Id, std::vector<vf::Box>> documentRegions_;
+    std::unordered_map<vf::Id, std::pair<vf::ControlRole, bool>> documentRoles_;
     bool documentPartial_{};
     vf::PaneDiscoveryResult paneDiscovery_;
     std::size_t paneChoice_{};
@@ -372,7 +383,7 @@ class Application {
     void showError(const std::wstring& error) {
         if (exiting_) return;
         loading_ = false; ready_ = false; failed_ = true;
-        index_.reset(); matches_.clear();
+        index_.reset(); matches_.clear(); visibleCopies_.clear();
         if (overlay_) overlay_->release();
         SetWindowTextW(count_, L"Error");
         setStatus(error + L"\nF5 retry   |   Esc close");
@@ -469,6 +480,80 @@ class Application {
             SetTimer(window_, ScrollMaxTimer, 800, nullptr);
         }
     }
+    vf::OverlayRects currentOverlayRects(const vf::Coordinates& coordinates) const {
+        vf::OverlayRects overlays;
+        auto addDesktop = [&](const vf::Box& desktop) {
+            if (!(desktop.width > 0 && desktop.height > 0)) return;
+            const auto box = vf::desktopToCapture(coordinates, desktop);
+            overlays.rects.push_back(vf::PanelArea{
+                int(std::floor(box.x)) - 1, int(std::floor(box.y)) - 1,
+                int(std::ceil(box.width)) + 2, int(std::ceil(box.height)) + 2});
+        };
+        if (window_) {
+            RECT rect{};
+            if (GetWindowRect(window_, &rect))
+                addDesktop(vf::Box{double(rect.left), double(rect.top),
+                                   double(rect.right - rect.left),
+                                   double(rect.bottom - rect.top)});
+        }
+        if (!documentHits_.empty()) {
+            for (const auto& occurrence : mergedOccurrences_)
+                if (!occurrence.regions.empty()) addDesktop(occurrence.bounds);
+        } else {
+            for (const auto& match : matches_) addDesktop(match.bounds);
+        }
+        return overlays;
+    }
+    // Establishes a clean visual baseline for the active pane after each accepted capture. The
+    // search bar and current highlight boxes are masked so the app's own overlay is never treated
+    // as document change (PLANS.md feature 21).
+    void armChangeBaseline(const vf::SessionRevision& revision, const vf::Coordinates& coordinates) {
+        changeBaseline_ = false;
+        if (!options_.liveChanges) return;
+        std::shared_ptr<vf::Bitmap> bitmap;
+        {
+            std::lock_guard lock(mutex_);
+            if (frame_.revision == revision) bitmap = frame_.bitmap;
+        }
+        if (!bitmap || bitmap->width <= 0 || bitmap->height <= 0) return;
+        vf::FrameBuffer frame{bitmap->pixels, bitmap->width, bitmap->height, bitmap->width * 4};
+        vf::PanelArea pane{0, 0, bitmap->width, bitmap->height};
+        if (const auto outline = currentPaneOutline()) {
+            const auto box = vf::desktopToCapture(coordinates, *outline);
+            const int x0 = std::clamp(int(std::floor(box.x)), 0, bitmap->width - 1);
+            const int y0 = std::clamp(int(std::floor(box.y)), 0, bitmap->height - 1);
+            const int x1 = std::clamp(int(std::ceil(box.x + box.width)), x0 + 1, bitmap->width);
+            const int y1 = std::clamp(int(std::ceil(box.y + box.height)), y0 + 1, bitmap->height);
+            pane = vf::PanelArea{x0, y0, x1 - x0, y1 - y0};
+        }
+        changeDetector_.setSearchActive(true);
+        changeDetector_.setPane(1, pane);
+        changeDetector_.setBaseline(frame, currentOverlayRects(coordinates));
+        changeBaseline_ = true;
+    }
+    void onVisualSample() {
+        if (!options_.liveChanges || !changeBaseline_ || !session_.active() || exiting_) return;
+        if (session_.phase() != vf::SessionPhase::Running || capturing_ || loading_ || !ready_) return;
+        try {
+            const HMONITOR monitor = monitor_ ? monitor_ : vf::cursorMonitor();
+            vf::Capture capture = vf::captureScreen(monitor, vf::Ocr::maxDimension());
+            if (!capture.bitmap || capture.bitmap->width <= 0) return;
+            vf::FrameBuffer frame{capture.bitmap->pixels, capture.bitmap->width,
+                                  capture.bitmap->height, capture.bitmap->width * 4};
+            const auto result = changeDetector_.checkNow(frame, currentOverlayRects(capture.coordinates),
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    vf::Clock::now().time_since_epoch()).count());
+            if (result.refresh) {
+                cancelPendingReveal();
+                overlay_->hide();
+                SetTimer(window_, ScrollDebounceTimer, 180, nullptr);
+                if (!scrollMaxArmed_) {
+                    scrollMaxArmed_ = true;
+                    SetTimer(window_, ScrollMaxTimer, 800, nullptr);
+                }
+            }
+        } catch (...) { /* a transient capture failure never breaks the search */ }
+    }
     static vf::TargetId targetIdentity(HWND window) {
         DWORD process{};
         if (window) GetWindowThreadProcessId(window, &process);
@@ -503,6 +588,7 @@ class Application {
         navigating_ = false;
         pendingMove_ = {};
         documentRegions_.clear();
+        documentRoles_.clear();
         documentPartial_ = false;
         mergedOccurrences_.clear();
         mergedVisualWords_.clear();
@@ -695,6 +781,12 @@ class Application {
                 }
             }
         } else if (index_ && !matches_.empty() && selection_ < matches_.size()) {
+            if (selection_ < visibleCopies_.size()) {
+                const auto& copy = visibleCopies_[selection_];
+                output = mode == 0 ? copy.match : mode == 1 ? copy.line : copy.context;
+            }
+        }
+        if (output.empty() && index_ && !matches_.empty() && selection_ < matches_.size()) {
             const auto spans = index_->findSpans(text);
             if (selection_ < spans.size()) {
                 const auto& span = spans[selection_];
@@ -733,6 +825,20 @@ class Application {
             selectionTracker_.select(*block, *hit, navigator_.selectedIndex() + 1);
         }
     }
+    static vf::ControlRole roleForControlType(int type) {
+        switch (type) {
+        case UIA_ButtonControlTypeId: return vf::ControlRole::Button;
+        case UIA_CheckBoxControlTypeId: return vf::ControlRole::CheckBox;
+        case UIA_RadioButtonControlTypeId: return vf::ControlRole::RadioButton;
+        case UIA_EditControlTypeId: return vf::ControlRole::Edit;
+        case UIA_HyperlinkControlTypeId: return vf::ControlRole::Link;
+        case UIA_ImageControlTypeId: return vf::ControlRole::Bitmap;
+        case UIA_TextControlTypeId: return vf::ControlRole::Text;
+        case UIA_HeaderControlTypeId:
+        case UIA_HeaderItemControlTypeId: return vf::ControlRole::Heading;
+        default: return vf::ControlRole::Unknown;
+        }
+    }
     bool fuzzyQuery() const {
         const auto& q = options_.query;
         return q.ocrVariants && q.mode == vf::QueryMode::Literal && !q.advanced &&
@@ -748,6 +854,27 @@ class Application {
     // Ordinary text keeps the existing literal reading-flow search.
     std::vector<vf::Hit> findDocumentHits(const std::wstring& text) {
         if (!documentIndex_ || text.empty()) return {};
+        if (options_.semantic) {
+            queryError_.clear();
+            std::vector<vf::MarkedBlock> marked;
+            marked.reserve(documentIndex_->blocks().size());
+            for (const auto& block : documentIndex_->blocks())
+                marked.push_back(vf::MarkedBlock{block, vf::BoundaryKind::Paragraph});
+            const auto passages = vf::buildPassages(marked);
+            const auto result = vf::semanticPassageSearch(passages, text);
+            semanticNotice_ = result.notice;
+            if (!result.hits.empty()) preview_ = result.hits.front().excerpt;
+            std::vector<vf::Hit> hits;
+            for (const auto& hit : result.hits) {
+                if (hit.blockHighlights.empty()) continue;
+                for (const auto& bh : hit.blockHighlights) {
+                    const vf::Hit candidate{bh.block, bh.revision, bh.begin, bh.end};
+                    if (std::find(hits.begin(), hits.end(), candidate) == hits.end())
+                        hits.push_back(candidate);
+                }
+            }
+            return hits;
+        }
         if (!querySpecial() && !fuzzyQuery()) { queryError_.clear(); return documentIndex_->find(text); }
         if (fuzzyQuery()) {
             queryError_.clear();
@@ -768,8 +895,14 @@ class Application {
         for (const auto& block : documentIndex_->blocks()) {
             vf::QueryNode node;
             node.block = block;
-            node.role = vf::ControlRole::Text;
-            node.roleConfirmed = false;
+            const auto known = documentRoles_.find(block.id);
+            if (known != documentRoles_.end()) {
+                node.role = known->second.first;
+                node.roleConfirmed = known->second.second;
+            } else {
+                node.role = vf::ControlRole::Text;
+                node.roleConfirmed = false;
+            }
             node.control = block.id;
             revisions[block.id] = block.revision;
             nodes.push_back(std::move(node));
@@ -786,41 +919,79 @@ class Application {
         return hits;
     }
     // Applies the same typed query options to visible OCR words, grouped into lines so exclusions
-    // stay local to one line and phrase/role/regex hits keep their word rectangles.
+    // stay local to one line and phrase/role/regex hits keep their word rectangles. Also records
+    // original-spelling copy text per displayed match (used by Copy Match/Line/Context).
     std::vector<vf::Match> findVisibleMatches(const std::wstring& text) {
+        visibleCopies_.clear();
         if (!index_ || text.empty()) return {};
-        const bool useFuzzy = fuzzyQuery();
-        if (!querySpecial() && !useFuzzy) { return index_->find(text); }
-        if (!useFuzzy) {
+        const bool useSemantic = options_.semantic;
+        const bool useEngine = !useSemantic && querySpecial();
+        const bool useFuzzy = !useSemantic && !useEngine && fuzzyQuery();
+        const bool useExact = !useSemantic && !useEngine && !useFuzzy;
+        if (useEngine) {
             queryEngine_.setQuery(text, options_.query);
             const auto& parsedCheck = queryEngine_.parsed();
             if (!parsedCheck.valid()) { queryError_ = parsedCheck.error; return {}; }
             queryError_.clear();
             if (parsedCheck.terms.empty() && parsedCheck.regex.source.empty()) return {};
         }
-        struct WordSlot { std::size_t begin{}, end{}; vf::Box box; };
-        struct Line { std::wstring text; std::size_t normalizedLength{}; std::vector<WordSlot> slots; };
+        struct WordSlot { std::size_t begin{}, end{}; vf::Box box; unsigned line{}; };
+        struct Line { std::wstring text; std::size_t normalizedLength{}; unsigned id{}; std::vector<WordSlot> slots; };
         std::vector<Line> lines;
         std::unordered_map<unsigned, std::size_t> lineIndex;
+        std::wstring combinedOriginal;
+        std::vector<std::size_t> wordGlobalBegin, wordGlobalEnd;
+        std::vector<unsigned> wordLineIds;
+        std::size_t globalPos{};
         for (const auto& word : mergedVisualWords_) {
             const std::wstring normalized = vf::normalize(word.text);
             if (normalized.empty()) continue;
             auto found = lineIndex.find(word.line);
             if (found == lineIndex.end()) {
                 found = lineIndex.emplace(word.line, lines.size()).first;
-                lines.push_back({});
+                lines.push_back(Line{});
+                lines.back().id = word.line;
             }
             Line& line = lines[found->second];
             if (!line.text.empty()) { line.text += L' '; line.normalizedLength += 1; }
             const std::size_t begin = line.normalizedLength;
-            line.text += word.text;  // keep original spelling/case for case-sensitive search
+            line.text += word.text;  // keep original spelling/case
             line.normalizedLength += normalized.size();
-            line.slots.push_back({begin, line.normalizedLength, word.bounds});
+            line.slots.push_back({begin, line.normalizedLength, word.bounds, word.line});
+            if (!combinedOriginal.empty()) combinedOriginal += L' ';
+            wordGlobalBegin.push_back(globalPos);
+            globalPos += normalized.size();
+            wordGlobalEnd.push_back(globalPos);
+            wordLineIds.push_back(word.line);
+            ++globalPos;  // separator between normalized words
+            combinedOriginal += word.text;
         }
-        auto mapHit = [&](std::size_t lineIndex, std::uint32_t begin, std::uint32_t end,
-                          std::vector<vf::Match>& matches) {
-            if (lineIndex >= lines.size()) return;
-            const auto& line = lines[lineIndex];
+        std::vector<vf::Block> lineBlocks;
+        lineBlocks.reserve(lines.size());
+        for (std::size_t i = 0; i < lines.size(); ++i)
+            lineBlocks.push_back(vf::makeBlock(i + 1, 1, 1, lines[i].text));
+        auto copyForLine = [&](std::size_t idx, std::uint32_t begin, std::uint32_t end,
+                               const std::wstring& fallback) {
+            VisualCopy copy;
+            if (idx >= lines.size()) { copy.match = copy.line = copy.context = fallback; return copy; }
+            copy.line = lines[idx].text;
+            const auto span = vf::sourceSpanFor(lineBlocks[idx], begin, end);
+            if (span && span->end <= lines[idx].text.size()) {
+                copy.match = lines[idx].text.substr(span->begin, span->end - span->begin);
+                const std::size_t pad = 24;
+                const std::size_t from = span->begin > pad ? span->begin - pad : 0;
+                const std::size_t to = std::min(lines[idx].text.size(), std::size_t(span->end) + pad);
+                copy.context = lines[idx].text.substr(from, to - from);
+            } else {
+                copy.match = copy.context = fallback;
+            }
+            if (copy.match.empty()) copy.match = fallback;
+            return copy;
+        };
+        auto mapHit = [&](std::size_t idx, std::uint32_t begin, std::uint32_t end,
+                          const std::wstring& fallback, std::vector<vf::Match>& matches) {
+            if (idx >= lines.size()) return;
+            const auto& line = lines[idx];
             vf::Match match;
             bool has = false;
             for (const auto& slot : line.slots) {
@@ -831,29 +1002,79 @@ class Application {
                     match.regions.back() = vf::unite(match.regions.back(), slot.box);
                 }
             }
-            if (has) matches.push_back(std::move(match));
+            if (!has) return;
+            matches.push_back(std::move(match));
+            visibleCopies_.push_back(copyForLine(idx, begin, end, fallback));
         };
         std::vector<vf::Match> matches;
-        if (useFuzzy) {
-            std::vector<vf::Block> blocks;
-            blocks.reserve(lines.size());
-            for (std::size_t i = 0; i < lines.size(); ++i) {
-                vf::Block block = vf::makeBlock(i + 1, 1, 1, lines[i].text);
-                // Visual locator marks OCR-derived text so optional approximate matches apply.
-                block.locations.push_back(vf::VisualRef{1, 1, 0, 0, 1, 1});
-                blocks.push_back(std::move(block));
+        if (useExact) {
+            const auto spans = index_->findSpans(text);
+            const vf::Block combined = vf::makeBlock(1, 1, 1, combinedOriginal);
+            for (const auto& span : spans) {
+                const auto geometry = index_->geometry(span);
+                if (geometry.regions.empty()) continue;
+                VisualCopy copy;
+                const auto sourceSpan = vf::sourceSpanFor(
+                    combined, static_cast<std::uint32_t>(span.begin),
+                    static_cast<std::uint32_t>(span.end));
+                if (sourceSpan && sourceSpan->end <= combinedOriginal.size()) {
+                    copy.match = combinedOriginal.substr(sourceSpan->begin,
+                                                         sourceSpan->end - sourceSpan->begin);
+                    const std::size_t pad = 24;
+                    const std::size_t from = sourceSpan->begin > pad ? sourceSpan->begin - pad : 0;
+                    const std::size_t to = std::min(combinedOriginal.size(),
+                                                    std::size_t(sourceSpan->end) + pad);
+                    copy.context = combinedOriginal.substr(from, to - from);
+                }
+                unsigned lineId{};
+                for (std::size_t w = 0; w < wordGlobalBegin.size(); ++w) {
+                    if (wordGlobalEnd[w] > span.begin && wordGlobalBegin[w] < span.end) {
+                        lineId = wordLineIds[w];
+                        break;
+                    }
+                }
+                auto lineFound = lineIndex.find(lineId);
+                if (lineFound != lineIndex.end()) copy.line = lines[lineFound->second].text;
+                if (copy.match.empty()) copy.match = text;
+                if (copy.context.empty()) copy.context = copy.match;
+                if (copy.line.empty()) copy.line = copy.match;
+                matches.push_back(geometry);
+                visibleCopies_.push_back(std::move(copy));
             }
+            return matches;
+        }
+        if (useSemantic) {
+            std::vector<vf::MarkedBlock> marked;
+            marked.reserve(lines.size());
+            for (std::size_t i = 0; i < lines.size(); ++i)
+                marked.push_back(vf::MarkedBlock{
+                    vf::makeBlock(i + 1, 1, 1, lines[i].text), vf::BoundaryKind::Paragraph});
+            const auto passages = vf::buildPassages(marked);
+            const auto result = vf::semanticPassageSearch(passages, text);
+            semanticNotice_ = result.notice;
+            if (!result.hits.empty()) preview_ = result.hits.front().excerpt;
+            for (const auto& hit : result.hits) {
+                for (const auto& bh : hit.blockHighlights)
+                    mapHit(bh.block ? bh.block - 1 : static_cast<std::size_t>(-1),
+                           bh.begin, bh.end, hit.excerpt, matches);
+            }
+            return matches;
+        }
+        if (useFuzzy) {
+            std::vector<vf::Block> blocks = lineBlocks;
+            for (auto& block : blocks)
+                block.locations.push_back(vf::VisualRef{1, 1, 0, 0, 1, 1});
             const auto fuzzy = vf::searchFuzzy(blocks, text, vf::FuzzyOptions{});
             for (const auto& match : fuzzy)
                 mapHit(match.block ? match.block - 1 : static_cast<std::size_t>(-1),
-                       match.begin, match.end, matches);
+                       match.begin, match.end, match.sourceText, matches);
             return matches;
         }
         std::vector<vf::QueryNode> nodes;
         nodes.reserve(lines.size());
         for (std::size_t i = 0; i < lines.size(); ++i) {
             vf::QueryNode node;
-            node.block = vf::makeBlock(i + 1, 1, 1, lines[i].text);
+            node.block = lineBlocks[i];
             node.role = vf::ControlRole::Text;
             node.roleConfirmed = false;
             node.control = i + 1;
@@ -862,7 +1083,8 @@ class Application {
         const auto result = queryEngine_.search(nodes);
         if (result.regexBudgetExceeded) queryError_ = L"regular expression budget exceeded; stopped";
         for (const auto& q : result.hits)
-            mapHit(q.node ? q.node - 1 : static_cast<std::size_t>(-1), q.begin, q.end, matches);
+            mapHit(q.node ? q.node - 1 : static_cast<std::size_t>(-1), q.begin, q.end,
+                   q.matched, matches);
         return matches;
     }
     void recomputeDocumentHits(std::optional<vf::Hit> preserve) {
@@ -894,6 +1116,7 @@ class Application {
             navigator_.clear();
             selectionTracker_.clear();
             documentRegions_.clear();
+            documentRoles_.clear();
             documentPartial_ = false;
             mergedOccurrences_.clear();
             if (ready_) updateSearch(); else render();
@@ -902,9 +1125,18 @@ class Application {
         const auto previous = navigator_.selected();
         documentIndex_ = std::make_unique<vf::DocumentIndex>(std::move(message.blocks));
         documentRegions_.clear();
+        documentRoles_.clear();
         const auto& blocks = documentIndex_->blocks();
-        for (std::size_t i = 0; i < blocks.size() && i < message.regions.size(); ++i)
-            if (!message.regions[i].empty()) documentRegions_[blocks[i].id] = message.regions[i];
+        for (std::size_t i = 0; i < blocks.size(); ++i) {
+            if (i < message.regions.size() && !message.regions[i].empty())
+                documentRegions_[blocks[i].id] = message.regions[i];
+            if (i < message.controlTypes.size()) {
+                const auto role = roleForControlType(message.controlTypes[i]);
+                documentRoles_[blocks[i].id] = {role, role != vf::ControlRole::Unknown};
+            } else {
+                documentRoles_[blocks[i].id] = {vf::ControlRole::Text, true};
+            }
+        }
         documentPartial_ = message.partial;
         if (selectionTracker_.hasSelection() && !query().empty()) {
             // Re-read / row insertion / removal: reconcile the selected occurrence by identity,
@@ -1096,11 +1328,13 @@ class Application {
         navigating_ = false;
         scrollMaxArmed_ = false;
         KillTimer(window_, ScrollDebounceTimer); KillTimer(window_, ScrollMaxTimer);
+        KillTimer(window_, VisualSampleTimer);
+        changeBaseline_ = false;
         loading_ = true; capturing_ = true; ready_ = false;
         notice_.clear();
         sessionStart_ = vf::Clock::now();
         ++rasterSessionEpoch_;
-        overlay_->release(); index_.reset(); matches_.clear(); selection_ = 0;
+        overlay_->release(); index_.reset(); matches_.clear(); visibleCopies_.clear(); selection_ = 0;
         mergedOccurrences_.clear(); mergedVisualWords_.clear();
         ShowWindow(stop_, SW_HIDE);
         ocrWords_.clear(); exact_ = {}; ocrArrived_ = ocrFinal_ = textFinal_ = failed_ = false; firstMs_ = 0;
@@ -1190,6 +1424,9 @@ class Application {
         stopScrollWatch();
         stopFocusWatch();
         stopGeometryWatch();
+        KillTimer(window_, VisualSampleTimer);
+        changeBaseline_ = false;
+        changeDetector_.setSearchActive(false);
         session_.close();
         token_ = session_.revision().session;
         active_ = false; loading_ = false; capturing_ = false; ready_ = false;
@@ -1204,7 +1441,7 @@ class Application {
         ShowWindow(window_, SW_HIDE);
         SetWindowDisplayAffinity(window_, 0 /* WDA_NONE */);
         if (overlay_) overlay_->release();
-        index_.reset(); std::vector<vf::Match>().swap(matches_);
+        index_.reset(); std::vector<vf::Match>().swap(matches_); visibleCopies_.clear();
         std::vector<vf::Word>().swap(ocrWords_); exact_ = {};
         SetWindowTextW(edit_, L"");
         if (restore && hadFocus && IsWindow(originalWindow_)) SetForegroundWindow(originalWindow_);
@@ -1221,16 +1458,18 @@ class Application {
         const auto text = query();
         const auto beforeQuery = session_.revision().query;
         session_.editQuery(text);  // even before the first result, so stale query results stay stale
-        if (querySpecial()) {
+        if (querySpecial() && !options_.semantic) {
             queryEngine_.setQuery(text, options_.query);
             const auto& parsed = queryEngine_.parsed();
             queryError_ = parsed.valid() ? std::wstring() : parsed.error;
         } else {
             queryError_.clear();
         }
+        if (!options_.semantic) semanticNotice_.clear();
         if (session_.revision().query != beforeQuery) {
             notice_.clear();
             preview_.clear();
+            semanticNotice_.clear();
             cancelPendingReveal();
             selectionTracker_.clear();
             if (documentIndex_) recomputeDocumentHits(std::nullopt);
@@ -1260,6 +1499,9 @@ class Application {
             }
         }
         if (!queryError_.empty()) state = L"Query error: " + queryError_;
+        else if (!semanticNotice_.empty() && !notice_.empty()) state = notice_ + L" · " + semanticNotice_;
+        else if (!semanticNotice_.empty() && state.empty()) state = semanticNotice_;
+        else if (!semanticNotice_.empty() && !preview_.empty()) state += L" · " + semanticNotice_;
         else if (!preview_.empty() && !notice_.empty()) state = notice_ + L" · " + preview_;
         else if (!notice_.empty()) state = notice_;
         else if (!preview_.empty()) state += (state.empty() ? L"" : L" · ") + preview_;
@@ -1545,6 +1787,7 @@ class Application {
                                 read->partial = result.partial;
                                 read->blocks = std::move(result.blocks);
                                 read->regions = std::move(result.regions);
+                                read->controlTypes = std::move(result.controlTypes);
                             }
                         }
                     } catch (...) { /* visible search still works */ }
@@ -2233,6 +2476,9 @@ class Application {
                 if (!SetWindowDisplayAffinity(window_, 0 /* WDA_NONE */))
                     throw vf::winError("Cannot restore search bar in screenshots");
                 overlay_->prepare(captured->coordinates);
+                armChangeBaseline(captured->revision, captured->coordinates);
+                if (options_.liveChanges && changeBaseline_)
+                    SetTimer(window_, VisualSampleTimer, 700, nullptr);
             }
             return 0;
         }
@@ -2302,6 +2548,7 @@ class Application {
         case WM_TIMER:
             if (w == 7) { KillTimer(window_,7); PostMessageW(window_,WM_HOTKEY,1,0); }
             else if (w == 8) { KillTimer(window_,8); smoke(); }
+            else if (w == VisualSampleTimer) onVisualSample();
             else if (w == ScrollDebounceTimer || w == ScrollMaxTimer) refreshPixels(true);
             else if (w == 9) { KillTimer(window_,9); smokePassed_ = false; finishSmoke(); }
             return 0;
